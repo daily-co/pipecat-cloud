@@ -56,3 +56,11 @@ async def test_lookup_uses_bubble_error_so_failures_print_nothing():
     with patch("pipecatcloud.cli.commands.deploy.API", api):
         await _org_has_public_key("org")
     api.bubble_error.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_exception_from_the_lookup_is_unknown_not_a_failed_deploy():
+    api = MagicMock()
+    api.bubble_error.return_value.api_keys = AsyncMock(side_effect=OSError("config not writable"))
+    with patch("pipecatcloud.cli.commands.deploy.API", api):
+        assert await _org_has_public_key("org") is None

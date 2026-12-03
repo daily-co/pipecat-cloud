@@ -45,7 +45,7 @@ from pipecatcloud._utils.deploy_utils import (
     with_deploy_config,
 )
 from pipecatcloud._utils.github_utils import short_sha
-from pipecatcloud._utils.log_utils import describe_api_error, describe_body
+from pipecatcloud._utils.log_utils import describe_api_error, describe_body, describe_exception
 from pipecatcloud._utils.regions import (
     get_regions,
     region_error,
@@ -304,7 +304,14 @@ async def _org_has_public_key(org: str) -> bool | None:
     an active public key. This is a hint after a successful deploy, so a failed lookup is not
     an error: bubble_error keeps the client from printing one.
     """
-    data, error = await API.bubble_error().api_keys(org=org)
+    try:
+        data, error = await API.bubble_error().api_keys(org=org)
+    except Exception as e:
+        # bubble_error only quiets an error the API answered with. A failure on our side of
+        # the request (a token refresh that can't write the config file, say) still raises,
+        # and it must not turn a deploy that already landed into a failed command.
+        logger.debug(f"Public API key lookup failed: {describe_exception(e)}")
+        return None
     if error or not isinstance(data, dict):
         return None
     return any(not key.get("revoked") for key in data.get("public") or [])
