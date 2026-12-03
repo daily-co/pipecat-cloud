@@ -764,6 +764,14 @@ class GitDeployResult:
     superseded_by: str | None = None
 
 
+def git_deploy_succeeded(result: GitDeployResult) -> bool:
+    """Whether the followed deploy attempt finished and succeeded."""
+    return (
+        result.outcome is GitDeployWait.TERMINAL
+        and (result.deploy or {}).get("status") == "succeeded"
+    )
+
+
 async def follow_git_deploy(agent_name: str, org: str | None, commit_sha: str) -> GitDeployResult:
     """Poll an agent's latest deploy attempt until it resolves.
 
@@ -849,7 +857,7 @@ def report_git_deploy_result(
         deploy = result.deploy or {}
         status_value = deploy.get("status")
         commit = deploy.get("commitSha")
-        if status_value == "succeeded":
+        if git_deploy_succeeded(result):
             console.success(
                 f"Deployed '{agent_name}'" + (f" from commit {short_sha(commit)}" if commit else "")
             )

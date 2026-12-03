@@ -36,6 +36,7 @@ from pipecatcloud._utils.deploy_utils import (
     ScalingParams,
     auth_settings_turned_off,
     follow_git_deploy,
+    git_deploy_succeeded,
     interpret_deployment_status,
     parse_resources_option,
     report_git_deploy_result,
@@ -317,6 +318,21 @@ async def _org_has_public_key(org: str) -> bool | None:
     return any(not key.get("revoked") for key in data.get("public") or [])
 
 
+async def _sandbox_hint(org: str, sandbox_link: str) -> str:
+    """The Sandbox link for a deployed agent, led by a note if the org has no public key."""
+    key_note = ""
+    if await _org_has_public_key(org) is False:
+        key_note = (
+            "[yellow]The Sandbox needs a public API key. Create one:[/yellow]\n"
+            f"[bold yellow]`{PIPECAT_CLI_NAME} organizations keys create`[/bold yellow]\n\n"
+        )
+    return (
+        f"{key_note}"
+        f"[white]Talk to your agent in the Sandbox:\n[/white]"
+        f"[link={sandbox_link}]{sandbox_link}[/link]"
+    )
+
+
 async def _report_git_first_deploy(params: DeployConfigParams, org: str) -> None:
     """Follow the first deploy of a newly created git-sourced agent.
 
@@ -334,6 +350,12 @@ async def _report_git_first_deploy(params: DeployConfigParams, org: str) -> None
     # superseded it.
     result = await follow_git_deploy(agent_name=params.agent_name or "", org=org, commit_sha="")
     report_git_deploy_result(result, params.agent_name or "", first_deploy=True)
+
+    # Only a first deploy that finished and succeeded: a failed, superseded or still
+    # building one exits or reports above, and has nothing to try yet.
+    if git_deploy_succeeded(result):
+        sandbox_link = sandbox_url(config.get("dashboard_host"), org, params.agent_name or "")
+        console.print(f"\n{await _sandbox_hint(org, sandbox_link)}")
 
 
 async def _deploy(params: DeployConfigParams, org, force: bool = False):
@@ -615,18 +637,9 @@ async def _deploy(params: DeployConfigParams, org, force: bool = False):
         )
 
     if is_ready:
-        key_note = ""
-        if await _org_has_public_key(org) is False:
-            key_note = (
-                "[yellow]The Sandbox needs a public API key. Create one:[/yellow]\n"
-                f"[bold yellow]`{PIPECAT_CLI_NAME} organizations keys create`[/bold yellow]\n\n"
-            )
-
         console.success(
             f"Agent deployment [bold]'{params.agent_name}'[/bold] is ready\n\n"
-            f"{key_note}"
-            f"[white]Talk to your agent in the Sandbox:\n[/white]"
-            f"[link={sandbox_link}]{sandbox_link}[/link]",
+            f"{await _sandbox_hint(org, sandbox_link)}",
             title_extra=f"{'Update' if existing_agent else 'Deployment'} complete",
         )
     elif last_status and last_status.is_available:
