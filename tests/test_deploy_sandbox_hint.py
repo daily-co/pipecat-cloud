@@ -1,4 +1,4 @@
-"""The public-key hint shown after a deploy: only a confirmed absence of keys triggers it."""
+"""The public-key hint shown after a deploy: only a confirmed absence of active keys triggers it."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +16,22 @@ def fake_api(result):
 @pytest.mark.asyncio
 async def test_org_with_public_key():
     api = fake_api(({"public": [{"id": "k1"}], "private": []}, None))
+    with patch("pipecatcloud.cli.commands.deploy.API", api):
+        assert await _org_has_public_key("org") is True
+
+
+@pytest.mark.asyncio
+async def test_revoked_public_keys_do_not_count():
+    api = fake_api(({"public": [{"id": "k1", "revoked": True}], "private": []}, None))
+    with patch("pipecatcloud.cli.commands.deploy.API", api):
+        assert await _org_has_public_key("org") is False
+
+
+@pytest.mark.asyncio
+async def test_one_active_key_among_revoked_ones_counts():
+    api = fake_api(
+        ({"public": [{"id": "k1", "revoked": True}, {"id": "k2", "revoked": False}]}, None)
+    )
     with patch("pipecatcloud.cli.commands.deploy.API", api):
         assert await _org_has_public_key("org") is True
 

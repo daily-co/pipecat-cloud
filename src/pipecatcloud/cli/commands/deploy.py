@@ -298,15 +298,16 @@ async def _cloud_build_flow(
 
 
 async def _org_has_public_key(org: str) -> bool | None:
-    """Whether the organization has any public API key, or None if that can't be told.
+    """Whether the organization has an active public API key, or None if that can't be told.
 
-    The Sandbox needs a public key. This is a hint after a successful deploy, so a
-    failed lookup is not an error: bubble_error keeps the client from printing one.
+    The API lists revoked keys alongside active ones, so those don't count. The Sandbox needs
+    an active public key. This is a hint after a successful deploy, so a failed lookup is not
+    an error: bubble_error keeps the client from printing one.
     """
     data, error = await API.bubble_error().api_keys(org=org)
     if error or not isinstance(data, dict):
         return None
-    return len(data.get("public") or []) > 0
+    return any(not key.get("revoked") for key in data.get("public") or [])
 
 
 async def _report_git_first_deploy(params: DeployConfigParams, org: str) -> None:
