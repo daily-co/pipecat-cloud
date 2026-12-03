@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
+from urllib.parse import quote
 
 import toml
 import typer
@@ -340,6 +341,18 @@ class ResourcesConfig:
 
     def to_dict(self):
         return {"cpu": self.cpu, "memory": self.memory}
+
+
+DEFAULT_DASHBOARD_HOST = "https://pipecat.daily.co"
+
+
+def sandbox_url(dashboard_host: str | None, org: str, agent_name: str) -> str:
+    """Return the dashboard Sandbox URL for an agent.
+
+    Falls back to the default dashboard host if the setting is unset or empty.
+    """
+    host = (dashboard_host or DEFAULT_DASHBOARD_HOST).rstrip("/")
+    return f"{host}/{quote(org, safe='')}/agents/{quote(agent_name, safe='')}/sandbox"
 
 
 def parse_resources_option(value: str) -> "ResourcesConfig":
