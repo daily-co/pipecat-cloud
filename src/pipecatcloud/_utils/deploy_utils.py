@@ -20,6 +20,7 @@ from loguru import logger
 
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud.cli import PIPECAT_DEPLOY_CONFIG_PATH
+from pipecatcloud.config import DEFAULT_DASHBOARD_HOST
 from pipecatcloud.constants import KRISP_VIVA_MODELS, KrispVivaAudioFilter
 from pipecatcloud.exception import ConfigFileError
 
@@ -341,9 +342,6 @@ class ResourcesConfig:
 
     def to_dict(self):
         return {"cpu": self.cpu, "memory": self.memory}
-
-
-DEFAULT_DASHBOARD_HOST = "https://pipecat.daily.co"
 
 
 def sandbox_url(dashboard_host: str | None, org: str, agent_name: str) -> str:
