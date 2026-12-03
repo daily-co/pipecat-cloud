@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [1.7.0] - 2026-12-03
+
+### Added
+
+- `pcc-deploy.toml` accepts `whatsapp_auth` (`"none"` or `"token"`). With `"token"`, the agent's WhatsApp webhook requires your organization's public API key. The CLI warns when the API doesn't confirm the setting.
+  (PR [#232](https://github.com/daily-co/pipecat-cloud/pull/232))
+
+- Redeploying an agent that has `whatsapp_auth` or `websocket_auth` set to `"token"` from a `pcc-deploy.toml` without that key resets it to `"none"`, as before. The CLI now warns about this before you confirm the deploy.
+  (PR [#232](https://github.com/daily-co/pipecat-cloud/pull/232))
+
+- After a successful deploy, `pipecat cloud deploy` prints a link to the agent's Sandbox page in the dashboard, so you can talk to your agent in the browser right away. With `--json`, the result includes a `sandboxUrl` field (`null` if the deployment isn't ready).
+  (PR [#233](https://github.com/daily-co/pipecat-cloud/pull/233))
+
+### Changed
+
+- The deploy success panel no longer suggests `pipecat cloud project start`, which starts a session with no client attached. It now points to the Sandbox. The public API key note appears only when your organization has no public key (it used to depend on a default key in your local config), and it now appears above the Sandbox link.
+  (PR [#233](https://github.com/daily-co/pipecat-cloud/pull/233))
+
 ## [1.6.1] - 2026-11-17
 
 ### Changed
