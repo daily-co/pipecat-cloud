@@ -9,6 +9,8 @@ import typing
 
 # ---- Constants
 
+DEFAULT_DASHBOARD_HOST = "https://pipecat.daily.co"
+
 
 class _Setting(typing.NamedTuple):
     default: typing.Any = None
@@ -17,7 +19,7 @@ class _Setting(typing.NamedTuple):
 
 _SETTINGS = {
     "api_host": _Setting("https://api.pipecat.daily.co"),
-    "dashboard_host": _Setting("https://pipecat.daily.co"),
+    "dashboard_host": _Setting(DEFAULT_DASHBOARD_HOST),
     "init_zip_url": _Setting(
         "https://github.com/pipecat-ai/pipecat-quickstart/archive/refs/heads/main.zip"
     ),

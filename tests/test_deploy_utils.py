@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pipecatcloud._utils.deploy_utils import load_deploy_config_file
+from pipecatcloud._utils.deploy_utils import load_deploy_config_file, sandbox_url
 from pipecatcloud.exception import ConfigFileError
 
 
@@ -43,3 +43,24 @@ def test_malformed_toml_is_an_error(tmp_path: Path):
 
     with pytest.raises(ConfigFileError, match="not valid TOML"):
         load(path)
+
+
+class TestSandboxUrl:
+    def test_builds_url_from_host_org_and_agent(self):
+        assert (
+            sandbox_url("https://pipecat.daily.co", "my-org", "my-agent")
+            == "https://pipecat.daily.co/my-org/agents/my-agent/sandbox"
+        )
+
+    def test_trailing_slash_on_host_is_dropped(self):
+        assert (
+            sandbox_url("https://example.com/", "o", "a")
+            == "https://example.com/o/agents/a/sandbox"
+        )
+
+    @pytest.mark.parametrize("host", [None, ""])
+    def test_unset_host_uses_default(self, host):
+        assert sandbox_url(host, "o", "a") == "https://pipecat.daily.co/o/agents/a/sandbox"
+
+    def test_path_segments_are_encoded(self):
+        assert sandbox_url("https://h", "o/x", "a b") == "https://h/o%2Fx/agents/a%20b/sandbox"

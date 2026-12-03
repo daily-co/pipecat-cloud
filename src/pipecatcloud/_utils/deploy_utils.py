@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
+from urllib.parse import quote
 
 import toml
 import typer
@@ -19,6 +20,7 @@ from loguru import logger
 
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud.cli import PIPECAT_DEPLOY_CONFIG_PATH
+from pipecatcloud.config import DEFAULT_DASHBOARD_HOST
 from pipecatcloud.constants import KRISP_VIVA_MODELS, KrispVivaAudioFilter
 from pipecatcloud.exception import ConfigFileError
 
@@ -340,6 +342,15 @@ class ResourcesConfig:
 
     def to_dict(self):
         return {"cpu": self.cpu, "memory": self.memory}
+
+
+def sandbox_url(dashboard_host: str | None, org: str, agent_name: str) -> str:
+    """Return the dashboard Sandbox URL for an agent.
+
+    Falls back to the default dashboard host if the setting is unset or empty.
+    """
+    host = (dashboard_host or DEFAULT_DASHBOARD_HOST).rstrip("/")
+    return f"{host}/{quote(org, safe='')}/agents/{quote(agent_name, safe='')}/sandbox"
 
 
 def parse_resources_option(value: str) -> "ResourcesConfig":
@@ -753,6 +764,14 @@ class GitDeployResult:
     superseded_by: str | None = None
 
 
+def git_deploy_succeeded(result: GitDeployResult) -> bool:
+    """Whether the followed deploy attempt finished and succeeded."""
+    return (
+        result.outcome is GitDeployWait.TERMINAL
+        and (result.deploy or {}).get("status") == "succeeded"
+    )
+
+
 async def follow_git_deploy(agent_name: str, org: str | None, commit_sha: str) -> GitDeployResult:
     """Poll an agent's latest deploy attempt until it resolves.
 
@@ -838,7 +857,7 @@ def report_git_deploy_result(
         deploy = result.deploy or {}
         status_value = deploy.get("status")
         commit = deploy.get("commitSha")
-        if status_value == "succeeded":
+        if git_deploy_succeeded(result):
             console.success(
                 f"Deployed '{agent_name}'" + (f" from commit {short_sha(commit)}" if commit else "")
             )
