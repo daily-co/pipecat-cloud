@@ -62,6 +62,10 @@ class SessionArguments:
     Parameters:
         session_id (str | None): The unique identifier for the session, used to
             track it across requests.
+        agent_config (str | None): The agent configuration for this session, as
+            text exactly as Pipecat Cloud delivered it. Its format belongs to the
+            bot that reads it; pipecatcloud neither parses nor validates it.
+            ``None`` when the session carries none.
     """
 
     # ``session_id`` is intentionally declared here as a compatibility shim:
@@ -76,6 +80,9 @@ class SessionArguments:
     # before ``room_url`` on older pipecat-ai and raise "non-default argument
     # follows default argument".)
     session_id: str | None
+    # Keyword-only, so its default escapes the ordering problem above and it
+    # adds no positional parameter: positional construction is unchanged.
+    agent_config: str | None = field(default=None, kw_only=True)
 
 
 @dataclass
