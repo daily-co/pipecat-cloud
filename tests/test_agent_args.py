@@ -98,6 +98,87 @@ def test_subclasses_are_runner_argument_types():
     )
 
 
+# Every session type, named so that MOQSessionArguments is looked up only where
+# pipecat-ai has it, with the pipecat-ai runner type it extends and any keyword
+# it needs to construct.
+SESSION_TYPES = [
+    pytest.param("PipecatSessionArguments", "RunnerArguments", {}, id="Pipecat"),
+    pytest.param("DailySessionArguments", "DailyRunnerArguments", {}, id="Daily"),
+    pytest.param("WebSocketSessionArguments", "WebSocketRunnerArguments", {}, id="WebSocket"),
+    pytest.param("SmallWebRTCSessionArguments", "SmallWebRTCRunnerArguments", {}, id="SmallWebRTC"),
+    pytest.param(
+        "MOQSessionArguments",
+        "MOQRunnerArguments",
+        {"relay_url": RELAY_URL},
+        id="MOQ",
+        marks=needs_moq,
+    ),
+]
+
+AGENT_CONFIG = '{"prompt": "Be brief."}'
+
+
+def _positional_values(cls) -> list:
+    """A value for each parameter cls takes positionally: its default, or None."""
+    return [
+        None if p.default is p.empty else p.default
+        for p in inspect.signature(cls).parameters.values()
+        if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ]
+
+
+@dataclass
+class _SessionArgumentsWithoutAgentConfig:
+    """SessionArguments as it was before it declared agent_config."""
+
+    session_id: str | None
+
+
+@pytest.mark.parametrize(("name", "runner_name", "keywords"), SESSION_TYPES)
+def test_agent_config_defaults_to_none(name, runner_name, keywords):
+    cls = getattr(agent, name)
+    assert cls(*_positional_values(cls), **keywords).agent_config is None
+
+
+@pytest.mark.parametrize(("name", "runner_name", "keywords"), SESSION_TYPES)
+def test_agent_config_is_kept_as_given(name, runner_name, keywords):
+    """Passed by keyword and kept as the same text: pipecatcloud does not parse it."""
+    cls = getattr(agent, name)
+    args = cls(*_positional_values(cls), agent_config=AGENT_CONFIG, **keywords)
+    assert args.agent_config == AGENT_CONFIG
+
+
+@pytest.mark.parametrize(("name", "runner_name", "keywords"), SESSION_TYPES)
+def test_agent_config_is_keyword_only(name, runner_name, keywords):
+    cls = getattr(agent, name)
+    parameter = inspect.signature(cls).parameters["agent_config"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is None
+    with pytest.raises(TypeError, match="positional argument"):
+        cls(*_positional_values(cls), AGENT_CONFIG, **keywords)
+
+
+@pytest.mark.parametrize(("name", "runner_name", "keywords"), SESSION_TYPES)
+def test_agent_config_leaves_the_rest_of_the_signature_alone(name, runner_name, keywords):
+    """Against the same type built without agent_config: every other parameter,
+    field and positional (match) argument is the same, in the same order, on
+    whichever pipecat-ai this runs with."""
+    cls = getattr(agent, name)
+    without = dataclasses.make_dataclass(
+        f"{name}WithoutAgentConfig",
+        [],
+        bases=(getattr(runner_types, runner_name), _SessionArgumentsWithoutAgentConfig),
+    )
+    ours = inspect.signature(cls).parameters
+    assert [p for n, p in ours.items() if n != "agent_config"] == list(
+        inspect.signature(without).parameters.values()
+    )
+    assert [f.name for f in dataclasses.fields(cls) if f.name != "agent_config"] == [
+        f.name for f in dataclasses.fields(without)
+    ]
+    assert cls.__match_args__ == without.__match_args__
+
+
 def _moq_session_arguments(**overrides):
     """The arguments as pipecat-base builds them for a MoQ session."""
     values = {
