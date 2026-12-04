@@ -28,6 +28,7 @@ from pipecatcloud.cli.commands.project_group import AGENT_ALIAS_NAME, project_cl
 from pipecatcloud.cli.commands.regions import regions_cli
 from pipecatcloud.cli.commands.secrets import secrets_cli
 from pipecatcloud.cli.commands.spend_limit import spend_limit_cli
+from pipecatcloud.cli.commands.telephony import telephony_cli
 from pipecatcloud.cli.config import config
 from pipecatcloud.exception import ConfigFileError
 
@@ -170,6 +171,7 @@ entrypoint_cli_typer.add_typer(organization_cli, rich_help_panel="Commands")
 entrypoint_cli_typer.add_typer(regions_cli, rich_help_panel="Commands")
 entrypoint_cli_typer.add_typer(secrets_cli, rich_help_panel="Commands")
 entrypoint_cli_typer.add_typer(spend_limit_cli, rich_help_panel="Commands")
+entrypoint_cli_typer.add_typer(telephony_cli, rich_help_panel="Commands")
 # Profiles nest under the group — `pipecat cloud project profiles <cmd>` —
 # matching how the feature is spoken about (settled in #187 review before
 # customers could script the flat form).

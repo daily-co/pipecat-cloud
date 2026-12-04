@@ -60,6 +60,12 @@ _SETTINGS = {
     "service_parent_path": _Setting("/v1/organizations/{org}/services/{service}/parent"),
     "service_previews_path": _Setting("/v1/organizations/{org}/services/{service}/previews"),
     "service_watch_paths_path": _Setting("/v1/organizations/{org}/services/{service}/watch-paths"),
+    # Telephony: the organization's phone numbers, the dial-in binding that
+    # sends a number's calls to an agent, and numbers available to buy.
+    "telephony_phone_numbers_path": _Setting("/v1/organizations/{org}/telephony/phone-numbers"),
+    "telephony_available_phone_numbers_path": _Setting(
+        "/v1/organizations/{org}/telephony/available-phone-numbers"
+    ),
 }
 
 
