@@ -584,11 +584,17 @@ async def use_pat():
 
 
 @auth_cli.command(
-    name="whoami", help="Display data about the current user. Also show Daily API key."
+    name="whoami",
+    help="Display the current user, organization, auth method and Daily domain. Pass "
+    "--show-daily-key to also print the organization's Daily API key.",
 )
 @synchronizer.create_blocking
 @requires_login
-async def whomai():
+async def whomai(
+    show_daily_key: bool = typer.Option(
+        False, "--show-daily-key", help="Also print the organization's Daily API key"
+    ),
+):
     org = config.get("org")
 
     try:
@@ -611,10 +617,10 @@ async def whomai():
             if not account["name"] or not account["verbose_name"]:
                 raise
 
-            # Retrieve user Daily API key
+            # Retrieve the organization's Daily details (domain and API key).
             # Note: we don't raise an error if this fails, as it's not required for
             # the CLI to function
-            live.update("[dim]Fetching Daily API key...[/dim]")
+            live.update("[dim]Fetching Daily details...[/dim]")
 
             # Bubbled because this failure is non-fatal: without bubbling, the
             # API wrapper would render an error (and in json mode emit an
@@ -629,11 +635,19 @@ async def whomai():
 
             live.stop()
 
+            daily_domain = ((daily_api_key or {}).get("dailyOrganization") or {}).get("domainName")
+            key_value = (daily_api_key or {}).get("apiKey")
+            # The key prints only on request: whoami is run to check a login, and its
+            # output lands in terminals and coding agents' transcripts.
+            if daily_api_key and key_value and not show_daily_key:
+                daily_api_key = {**daily_api_key, "apiKey": None}
+
             if console.json_output:
                 console.output_json(
                     {
                         "user": user_data.get("user"),
                         "organization": account,
+                        "dailyDomain": daily_domain,
                         "dailyApiKey": daily_api_key,
                     }
                 )
@@ -645,16 +659,23 @@ async def whomai():
             token = config.get("token", "")
             auth_method = "PAT" if token.startswith("pcc_pat_") else "OAuth"
 
+            not_available = "[dim]N/A[/dim]"
+            rows = [
+                ("User", email),
+                (
+                    "Active Organization",
+                    f"{account['verbose_name']} [dim]({account['name']})[/dim]",
+                ),
+                ("Auth Method", auth_method),
+                ("Daily Domain", daily_domain or not_available),
+            ]
+            if show_daily_key:
+                rows.append(("Daily API Key", key_value or not_available))
+
             message = Columns(
                 [
-                    "[bold]User[/bold]\n"
-                    "[bold]Active Organization[/bold]\n"
-                    "[bold]Auth Method[/bold]\n"
-                    "[bold]Daily API Key[/bold]",
-                    f"{email}\n"
-                    f"{account['verbose_name']} [dim]({account['name']})[/dim]\n"
-                    f"{auth_method}\n"
-                    f"{daily_api_key.get('apiKey', '[dim]N/A[/dim]') if daily_api_key else '[dim]N/A[/dim]'}",
+                    "\n".join(f"[bold]{label}[/bold]" for label, _ in rows),
+                    "\n".join(value for _, value in rows),
                 ]
             )
             console.success(message)
