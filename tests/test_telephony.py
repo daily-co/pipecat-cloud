@@ -3,8 +3,9 @@
 Pins what scripts and people rely on: the request each command sends (a
 number's "+" goes in the path as %2B), one JSON object on stdout in JSON mode,
 the API's typed refusals turned into the next step to take, a 404 without a
-telephony code read as a server that lacks the routes, and no purchase or
-release without a confirmation or --force.
+telephony code read as a server that lacks the routes, and no purchase, no
+release, and no change that removes or replaces a custom webhook or PIN dial-in
+without a confirmation or --force.
 """
 
 import json
@@ -472,6 +473,13 @@ class TestErrors:
                 503,
                 _refusal("TELEPHONY-SEARCH-UNAVAILABLE", "Number search is unavailable."),
             ),
+            # Binding again is safe, so a gateway's answer stands.
+            (
+                "telephony_number_bind",
+                ["bind", NUMBER, "my-agent"],
+                504,
+                {"error": "Gateway Timeout", "code": "504"},
+            ),
             (
                 "telephony_number_bind",
                 ["bind", NUMBER, "my-agent"],
@@ -576,12 +584,30 @@ class TestErrors:
             assert result.exit_code == 1, result.output
             assert "[/a]" in result.output
 
-    def test_not_configured(self, api):
-        message = "Telephony binding is not configured on this server."
-        _fails(api, "telephony_number_bind", 503, _refusal("TELEPHONY-NOT-CONFIGURED", message))
-        result = run("bind", NUMBER, "my-agent", output="plain")
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            ("telephony_numbers", ["list"]),
+            ("telephony_number_bind", ["bind", NUMBER, "my-agent"]),
+            ("telephony_number_unbind", ["unbind", NUMBER]),
+            ("telephony_number_release", ["release", NUMBER, "--force"]),
+        ],
+    )
+    def test_not_configured(self, api, method, args):
+        """Every command the API refuses while its public URL is unset shows
+        the refusal the same way: the API's message, its code and the docs link."""
+        message = "Binding phone numbers to agents isn't available on this server."
+        body = _refusal("TELEPHONY-NOT-CONFIGURED", message)
+        _fails(api, method, 503, body)
+        result = run(*args, output="plain")
         assert result.exit_code == 1
         assert message in result.output
+        assert "TELEPHONY-NOT-CONFIGURED" in result.output
+        assert "error-codes#telephony-not-configured" in result.output
+        assert "may have gone through" not in result.output
+        result = run(*args)
+        assert result.exit_code == 1
+        assert json.loads(result.stdout) == {"error": body}
 
 
 class TestRealClient:
@@ -699,6 +725,40 @@ class TestRealClient:
         assert result.exit_code == 1
         message = json.loads(result.stdout)["error"]["error"]
         assert message.startswith("Could not read the answer from the Pipecat Cloud API")
+
+    def test_a_gateway_502_on_a_release_may_have_happened(self):
+        """A proxy's 502 carries a status, so the client did get an answer, but
+        not the API's: the release may have gone through behind it."""
+        client = self._client_answering(502, {"error": "Bad Gateway", "code": "502"})
+        with patch("pipecatcloud.cli.commands.telephony.API", client):
+            result = run("release", NUMBER, "--force", output="plain")
+        assert result.exit_code == 1
+        assert "The release got no answer from Pipecat Cloud, so it may have gone through." in (
+            result.output
+        )
+        assert "Bad Gateway" not in result.output
+
+    def test_a_bad_token_401_says_to_log_in(self):
+        """The login check runs in front of the telephony routes, so a missing,
+        bad or revoked token's 401 carries no capability header."""
+        client = self._client_answering(401, {"error": "Unauthorized", "code": "401"})
+        with patch("pipecatcloud.cli.commands.telephony.API", client):
+            result = run("list", output="plain")
+        assert result.exit_code == 1
+        assert "auth login" in result.output
+        assert ORG_NOT_FOUND not in result.output
+
+    def test_a_membership_401_names_the_organization(self):
+        """Only the organization check's 401, inside the telephony routes,
+        carries the capability header."""
+        client = self._client_answering(
+            401, {"error": "Unauthorized", "code": "401"}, capabilities=TELEPHONY_NUMBERS_CAPABILITY
+        )
+        with patch("pipecatcloud.cli.commands.telephony.API", client):
+            result = run("list", output="plain")
+        assert result.exit_code == 1
+        assert ORG_NOT_FOUND in result.output
+        assert "auth login" not in result.output
 
     def test_rate_limited_says_when_to_try_again(self):
         body = _refusal(
@@ -1006,6 +1066,22 @@ class TestSearch:
             ends_with="0100",
         )
 
+    def test_no_filter_is_a_search(self, api):
+        """The API answers a search with no filter with a sample of numbers."""
+        api.telephony_available_numbers = AsyncMock(return_value=({"data": self.AVAILABLE}, None))
+        result = run("search")
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == {"availablePhoneNumbers": self.AVAILABLE}
+        api.telephony_available_numbers.assert_awaited_once_with(
+            org="test-org",
+            area_code=None,
+            region=None,
+            city=None,
+            contains=None,
+            starts_with=None,
+            ends_with=None,
+        )
+
     def test_json_empty(self, api):
         api.telephony_available_numbers = AsyncMock(return_value=({"data": []}, None))
         result = run("search", "--area-code", "415")
@@ -1182,6 +1258,69 @@ class TestBuy:
         assert f"telephony numbers bind {NUMBER} <agent>\n" in result.output
 
 
+WRITES = [
+    (["buy", NUMBER, "--force"], "telephony_number_buy", "purchase"),
+    (["release", NUMBER, "--force"], "telephony_number_release", "release"),
+]
+
+
+@pytest.mark.parametrize(("args", "method", "action"), WRITES)
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (502, {"error": "Bad Gateway", "code": "502"}),
+        (504, {"error": "Gateway Timeout", "code": "504"}),
+    ],
+)
+def test_a_gateway_502_or_504_on_a_write_may_have_happened(api, args, method, action, status, body):
+    """A gateway answered, not the API, so the write may have gone through. A
+    gateway's answer doesn't name the capability."""
+    _fails(api, method, status, body)
+    api.last_response_offers.return_value = False
+    result = run(*args, "-o", "other-org")
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {
+        "error": {
+            "code": str(status),
+            "error": f"The {action} got no answer from Pipecat Cloud, so it may have gone "
+            "through. Check with pipecat cloud telephony numbers list -o other-org before "
+            "you try again.",
+        }
+    }
+    result = run(*args, output="plain")
+    assert result.exit_code == 1
+    assert "may have gone through" in result.output
+    assert body["error"] not in result.output
+
+
+@pytest.mark.parametrize(("args", "method", "action"), WRITES)
+def test_the_apis_own_502_on_a_write_is_shown_as_sent(api, args, method, action):
+    """The API's own 502 names the capability, and its message stands: the
+    API types the outcomes it couldn't confirm, and an untyped 502 can come
+    before anything was attempted."""
+    body = {"error": "The organization's Daily account couldn't be reached.", "code": "502"}
+    _fails(api, method, 502, body)
+    result = run(*args)
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"error": body}
+    result = run(*args, output="plain")
+    assert body["error"] in result.output
+    assert "may have gone through" not in result.output
+
+
+@pytest.mark.parametrize(("args", "method", "action"), WRITES)
+def test_a_503_on_a_write_is_shown_as_sent(api, args, method, action):
+    """A 503 usually means the request was turned away before anything happened."""
+    body = {"error": "Service Unavailable", "code": "503"}
+    _fails(api, method, 503, body)
+    result = run(*args)
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"error": body}
+    result = run(*args, output="plain")
+    assert "Service Unavailable" in result.output
+    assert "may have gone through" not in result.output
+
+
 class TestRelease:
     def test_force_releases_without_asking(self, api, questionary_answer):
         api.telephony_number_release = AsyncMock(
@@ -1214,7 +1353,11 @@ class TestRelease:
         )
         result = run("release", NUMBER, output="rich")
         assert result.exit_code == 0
-        assert NUMBER in questionary_answer.confirm.call_args.args[0]
+        assert questionary_answer.confirm.call_args.args[0] == (
+            f"Release {NUMBER} from organization 'test-org'? Its binding, if it has one "
+            "(an agent, a custom webhook or PIN dial-in), is removed with it. You may not be "
+            "able to buy the number back."
+        )
         assert "Released" in result.output
         api.telephony_number_release.assert_awaited_once_with(org="test-org", number=NUMBER)
 
@@ -1237,6 +1380,79 @@ class TestRelease:
         assert result.exit_code == 1
         assert message in result.output
 
+    @pytest.mark.parametrize(
+        ("dialin", "line"),
+        [
+            (PHONE_NUMBERS[0]["dialin"], "Removed its binding to agent 'dialin'."),
+            (PHONE_NUMBERS[1]["dialin"], "Removed its binding to agent 'old-bot'."),
+            (PHONE_NUMBERS[2]["dialin"], "Removed its binding to a custom webhook."),
+            (PHONE_NUMBERS[3]["dialin"], "Removed its PIN dial-in configuration."),
+            (
+                {"configId": "cfg-9", "type": "pinless_dialin", "binding": {"kind": "sip"}},
+                "Removed its dial-in configuration.",
+            ),
+        ],
+    )
+    def test_names_the_binding_it_removed(self, api, dialin, line):
+        answer = {"id": "pn-1", "number": NUMBER, "dialin": dialin, "dialInConfigRemains": False}
+        api.telephony_number_release = AsyncMock(return_value=(answer, None))
+        result = run("release", NUMBER, "--force", output="plain")
+        assert result.exit_code == 0
+        assert f"Released {NUMBER} from organization 'test-org'." in result.output
+        assert line in result.output
+        # A webhook URL can carry a token; the line names the kind alone.
+        assert "example.com" not in result.output
+        assert "Warning" not in result.output
+        result = run("release", NUMBER, "--force")
+        assert json.loads(result.stdout) == answer
+
+    def test_without_a_binding_names_none(self, api):
+        answer = {"id": "pn-1", "number": NUMBER, "dialin": None, "dialInConfigRemains": False}
+        api.telephony_number_release = AsyncMock(return_value=(answer, None))
+        result = run("release", NUMBER, "--force", output="plain")
+        assert result.exit_code == 0
+        assert f"Released {NUMBER} from organization 'test-org'." in result.output
+        assert "Removed" not in result.output
+        assert "Warning" not in result.output
+
+    def test_a_configuration_left_behind_is_a_warning(self, api):
+        message = (
+            "The number was released, but its dial-in configuration couldn't be removed. "
+            "Remove it with Daily's API."
+        )
+        answer = {
+            "id": "pn-1",
+            "number": NUMBER,
+            "dialin": PHONE_NUMBERS[2]["dialin"],
+            "dialInConfigRemains": True,
+            "message": message,
+        }
+        api.telephony_number_release = AsyncMock(return_value=(answer, None))
+        for output in ("plain", "rich"):
+            result = run("release", NUMBER, "--force", output=output)
+            assert result.exit_code == 0, result.output
+            assert "Released" in result.output
+            assert f"Warning: {message}" in " ".join(result.output.split())
+            assert "Removed" not in result.output
+        # Scripts get the body as the API sent it.
+        result = run("release", NUMBER, "--force")
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == answer
+
+    def test_a_configuration_left_behind_without_a_message(self, api):
+        answer = {"id": "pn-1", "number": NUMBER, "dialin": None, "dialInConfigRemains": True}
+        api.telephony_number_release = AsyncMock(return_value=(answer, None))
+        result = run("release", NUMBER, "--force", output="plain")
+        assert result.exit_code == 0
+        assert "Warning: The number's dial-in configuration couldn't be removed." in (result.output)
+
+    def test_markup_in_the_warning_prints_as_written(self, api):
+        answer = {"id": "pn-1", "number": NUMBER, "dialInConfigRemains": True, "message": "x [/a]"}
+        api.telephony_number_release = AsyncMock(return_value=(answer, None))
+        result = run("release", NUMBER, "--force", output="rich")
+        assert result.exit_code == 0, result.output
+        assert "x [/a]" in result.output
+
     def test_number_not_found(self, api):
         _fails(api, "telephony_number_release", 404, _refusal("TELEPHONY-NUMBER-NOT-FOUND"))
         result = run("release", NUMBER, "--force", output="plain")
@@ -1245,6 +1461,223 @@ class TestRelease:
         assert "telephony numbers list\n" in result.output
         result = run("release", NUMBER, "--force", "-o", "test-org", output="plain")
         assert "telephony numbers list -o test-org" in result.output
+
+
+# ---- bind and unbind over a custom webhook or PIN dial-in ----
+
+WEBHOOK_ON_BIND = (
+    "This phone number sends its calls to a custom webhook (https://example.com). "
+    "Bind with force to replace it."
+)
+WEBHOOK_ON_UNBIND = (
+    "This phone number sends its calls to a custom webhook (https://example.com). "
+    "Unbind with force to remove it."
+)
+PIN_ON_UNBIND = "This phone number is set up for PIN dial-in. Unbind with force to remove it."
+
+PROTECTED = [
+    pytest.param(
+        "bind",
+        "TELEPHONY-CUSTOM-WEBHOOK",
+        WEBHOOK_ON_BIND,
+        "Replace the custom webhook with agent 'my-agent'? The CLI can't restore the webhook URL.",
+        "Pass --force to replace it with agent 'my-agent'.",
+        id="bind-webhook",
+    ),
+    pytest.param(
+        "unbind",
+        "TELEPHONY-CUSTOM-WEBHOOK",
+        WEBHOOK_ON_UNBIND,
+        "Remove the custom webhook? The CLI can't restore the webhook URL.",
+        "Pass --force to remove it.",
+        id="unbind-webhook",
+    ),
+    pytest.param(
+        "unbind",
+        "TELEPHONY-PIN-DIALIN",
+        PIN_ON_UNBIND,
+        "Remove the PIN dial-in configuration? The CLI can't restore it.",
+        "Pass --force to remove it.",
+        id="unbind-pin",
+    ),
+]
+
+
+def _protected_command(command: str) -> tuple[list[str], str, dict, str]:
+    """The command's arguments, its client method, its answer and what it
+    prints on success."""
+    if command == "bind":
+        return (
+            ["bind", NUMBER, "my-agent"],
+            "telephony_number_bind",
+            {"phoneNumber": BOUND, "result": "updated"},
+            f"Rebound {NUMBER} to agent 'my-agent'.",
+        )
+    return (
+        ["unbind", NUMBER],
+        "telephony_number_unbind",
+        {"phoneNumber": {**BOUND, "dialin": None}},
+        f"Unbound {NUMBER}.",
+    )
+
+
+def _refuse_then(api, method: str, refusal: dict, *answers) -> AsyncMock:
+    mock = AsyncMock(side_effect=[(None, refusal), *answers])
+    setattr(api, method, mock)
+    api.error_status = 409
+    return mock
+
+
+@pytest.mark.parametrize(("command", "code", "message", "question", "hint"), PROTECTED)
+class TestProtectedBinding:
+    """A change that removes or replaces a custom webhook URL or PIN dial-in
+    configuration, which these commands can't restore, asks first; --force
+    skips the question, as it does on buy and release."""
+
+    def test_asks_then_repeats_with_force(
+        self, api, interactive, questionary_answer, command, code, message, question, hint
+    ):
+        args, method, answer, done = _protected_command(command)
+        mock = _refuse_then(api, method, _refusal(code, message), (answer, None))
+        result = run(*args, output="plain")
+        assert result.exit_code == 0, result.output
+        # The API's message says what is there; the question, what happens to it.
+        assert message in result.output
+        assert questionary_answer.confirm.call_args.args[0] == question
+        assert questionary_answer.confirm.call_args.kwargs == {"default": False}
+        assert [call.kwargs["force"] for call in mock.await_args_list] == [False, True]
+        assert done in result.output
+        assert hint not in result.output
+
+    def test_declined_cancels(
+        self, api, interactive, questionary_answer, command, code, message, question, hint
+    ):
+        questionary_answer.confirm.return_value.ask_async = AsyncMock(return_value=False)
+        args, method, answer, _ = _protected_command(command)
+        mock = _refuse_then(api, method, _refusal(code, message), (answer, None))
+        result = run(*args, output="plain")
+        assert result.exit_code == 1
+        assert "Cancelled by user" in result.output
+        mock.assert_awaited_once()
+
+    def test_without_a_terminal_keeps_the_refusal(
+        self, api, questionary_answer, command, code, message, question, hint
+    ):
+        args, method, answer, _ = _protected_command(command)
+        mock = _refuse_then(api, method, _refusal(code, message), (answer, None))
+        with patch("pipecatcloud._utils.console_utils.stdin_is_interactive", return_value=False):
+            result = run(*args, output="plain")
+        assert result.exit_code == 1
+        assert message in result.output
+        assert hint in result.output
+        mock.assert_awaited_once()
+        questionary_answer.confirm.assert_not_called()
+
+    def test_json_keeps_the_refusal(
+        self, api, interactive, questionary_answer, command, code, message, question, hint
+    ):
+        """JSON output is a script's mode: no question, even on a terminal."""
+        args, method, answer, _ = _protected_command(command)
+        refusal = _refusal(code, message)
+        mock = _refuse_then(api, method, refusal, (answer, None))
+        result = run(*args)
+        assert result.exit_code == 1
+        assert json.loads(result.stdout) == {"error": refusal}
+        mock.assert_awaited_once()
+        questionary_answer.confirm.assert_not_called()
+
+    def test_force_does_not_ask(
+        self, api, interactive, questionary_answer, command, code, message, question, hint
+    ):
+        args, method, answer, done = _protected_command(command)
+        mock = AsyncMock(return_value=(answer, None))
+        setattr(api, method, mock)
+        result = run(*args, "--force", output="plain")
+        assert result.exit_code == 0
+        assert done in result.output
+        assert [call.kwargs["force"] for call in mock.await_args_list] == [True]
+        questionary_answer.confirm.assert_not_called()
+
+
+def test_a_refused_repeat_is_reported(api, interactive, questionary_answer):
+    """The repeat with force is made once; a refusal of it is shown as any other."""
+    changed = "This phone number's dial-in configuration changed during the request. Try again."
+    mock = _refuse_then(
+        api,
+        "telephony_number_unbind",
+        _refusal("TELEPHONY-CUSTOM-WEBHOOK", WEBHOOK_ON_UNBIND),
+        (None, _refusal("TELEPHONY-BINDING-CHANGED", changed)),
+    )
+    result = run("unbind", NUMBER, output="plain")
+    assert result.exit_code == 1
+    assert changed in result.output
+    assert mock.await_count == 2
+
+
+def test_the_repeat_is_made_once(api, interactive, questionary_answer):
+    """A forced repeat refused the same way is reported, not asked about again."""
+    refusal = _refusal("TELEPHONY-CUSTOM-WEBHOOK", WEBHOOK_ON_UNBIND)
+    mock = _refuse_then(api, "telephony_number_unbind", refusal, (None, refusal), (None, refusal))
+    result = run("unbind", NUMBER, output="plain")
+    assert result.exit_code == 1
+    questionary_answer.confirm.assert_called_once()
+    assert mock.await_count == 2
+
+
+def test_bind_does_not_offer_to_replace_pin_dialin(api, interactive, questionary_answer):
+    """Binding can't replace PIN dial-in even with force, so it is not asked."""
+    message = (
+        "This phone number is set up for PIN dial-in, which binding would replace. "
+        "Unbind it with force first, then bind it."
+    )
+    _fails(api, "telephony_number_bind", 409, _refusal("TELEPHONY-PIN-DIALIN", message))
+    result = run("bind", NUMBER, "my-agent", output="plain")
+    assert result.exit_code == 1
+    assert f"telephony numbers unbind {NUMBER} --force" in result.output
+    api.telephony_number_bind.assert_awaited_once()
+    questionary_answer.confirm.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "code"),
+    [
+        ("telephony_number_unbind", ["unbind", NUMBER], "TELEPHONY-NO-BINDING"),
+        ("telephony_number_bind", ["bind", NUMBER, "my-agent"], "TELEPHONY-BINDING-CHANGED"),
+    ],
+)
+def test_other_refusals_are_not_asked_about(
+    api, interactive, questionary_answer, method, args, code
+):
+    _fails(api, method, 409, _refusal(code))
+    result = run(*args, output="plain")
+    assert result.exit_code == 1
+    getattr(api, method).assert_awaited_once()
+    questionary_answer.confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("output", ["plain", "rich"])
+def test_the_message_before_the_question_prints_as_written(
+    api, interactive, questionary_answer, output
+):
+    message = "This phone number sends its calls to a custom webhook (https://ex[/a]mple.com)."
+    _refuse_then(
+        api,
+        "telephony_number_bind",
+        _refusal("TELEPHONY-CUSTOM-WEBHOOK", message),
+        ({"phoneNumber": BOUND, "result": "updated"}, None),
+    )
+    result = run("bind", NUMBER, "my-agent", output=output)
+    assert result.exit_code == 0, result.output
+    assert "ex[/a]mple.com" in result.output
+
+
+def test_group_help_says_what_force_means():
+    root = typer.main.get_command(entrypoint_cli_typer)
+    numbers = root.commands["telephony"].commands["numbers"]  # type: ignore[attr-defined]
+    assert (
+        "--force skips the confirmation that bind, unbind, buy and release ask for, including "
+        "for a change that removes or replaces a custom webhook URL or PIN dial-in configuration."
+    ) in (numbers.help or "")
 
 
 def test_buy_help_says_numbers_are_billed_monthly():

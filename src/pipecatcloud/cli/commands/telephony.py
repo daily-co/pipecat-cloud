@@ -26,6 +26,7 @@ import typer
 from rich.markup import escape
 from rich.table import Table
 
+from pipecatcloud._utils import console_utils
 from pipecatcloud._utils.async_utils import synchronizer
 from pipecatcloud._utils.auth_utils import requires_login
 from pipecatcloud._utils.console_utils import console
@@ -65,7 +66,10 @@ telephony_cli = typer.Typer(
 )
 numbers_cli = typer.Typer(
     name="numbers",
-    help="Phone numbers: list, search, buy and release them, and bind them to agents",
+    help="Phone numbers: list, search, buy and release them, and bind them to agents\n\n"
+    "--force skips the confirmation that bind, unbind, buy and release ask for, "
+    "including for a change that removes or replaces a custom webhook URL or PIN "
+    "dial-in configuration.",
     no_args_is_help=True,
 )
 telephony_cli.add_typer(numbers_cli)
@@ -141,9 +145,9 @@ def _fail(
     `messages` replaces the API's message for a code where the CLI can say
     more (it knows the number, agent and organization); `hints` adds the next
     step for a code; `no_answer` replaces the generic message when the request
-    got no answer, for a write that may have happened anyway. In JSON mode the
-    error object goes to stdout, with the same message a person would read, and
-    the rest to stderr.
+    got no answer, or a gateway's, for a write that may have happened anyway.
+    In JSON mode the error object goes to stdout, with the same message a
+    person would read, and the rest to stderr.
     """
     body: dict = (
         dict(error) if isinstance(error, dict) else {"error": str(error) if error else None}
@@ -163,9 +167,18 @@ def _fail(
     own_message = True
     unauthorized = False
 
-    # A request that never left keeps the client's own "could not reach" message,
-    # which names the failure: it cannot have been carried out.
-    if no_answer and API.no_response() and not API.request_never_sent:
+    # A write may have been carried out when it got no answer, and when a
+    # gateway in front of the API answered for it with a 502 or 504. The API's
+    # own answers name the capability, so a 502 that does is the API's, and
+    # its message stands: the API types the outcomes it couldn't confirm. A
+    # 503 is left out: it usually means the request was turned away before
+    # anything happened. A request that never left keeps the client's own
+    # "could not reach" message, which names the failure: it cannot have been
+    # carried out.
+    unanswered = API.no_response() or (
+        not offers and not code.startswith(_CODE_PREFIX) and API.error_status in (502, 504)
+    )
+    if no_answer and unanswered and not API.request_never_sent:
         body["error"] = no_answer
         hint = None
     elif untyped_404 and not offers:
@@ -240,6 +253,31 @@ async def _confirm(question: str) -> None:
         raise typer.Exit(1)
 
 
+async def _confirm_override(error, questions: dict[str, str]) -> bool:
+    """Ask whether to repeat a bind or unbind that the API refused because it
+    would replace or remove a custom webhook URL or a PIN dial-in
+    configuration, which these commands can't restore. `questions` holds the
+    question for each refusal code that may be overridden.
+
+    True: the user said yes, so repeat the request with force. False: report
+    the refusal as it is, with its hint to pass --force. That is the answer for
+    any other refusal, and wherever nobody can be asked: JSON output, and input
+    that is not a terminal. A no cancels the command.
+    """
+    body = error if isinstance(error, dict) else {}
+    question = questions.get(str(body.get("code") or ""))
+    if question is None or console.json_output or not console_utils.stdin_is_interactive():
+        return False
+    # The API's message names what is there now; the question, what happens to it.
+    message = str(body.get("error") or "")
+    if message:
+        console.print(f"[yellow]{escape(message)}[/yellow]")
+    if not await questionary.confirm(question, default=False).ask_async():
+        console.cancel()
+        raise typer.Exit(1)
+    return True
+
+
 def _binding_text(phone_number: dict) -> str:
     """What a number's calls reach, in one cell."""
     dialin = phone_number.get("dialin")
@@ -259,6 +297,20 @@ def _binding_text(phone_number: dict) -> str:
     # A kind this CLI does not know yet: name what the API sent rather than
     # filing it under one it does.
     return str(kind or dialin.get("type") or "unknown")
+
+
+def _removed_text(phone_number: dict) -> str:
+    """What a release removed with the number. A webhook goes unnamed: its URL
+    can carry a token, and this line may be read in a CI log."""
+    binding = (phone_number.get("dialin") or {}).get("binding") or {}
+    kind = binding.get("kind")
+    if kind == "agent":
+        return f"Removed its binding to agent '{binding.get('agent') or ''}'."
+    if kind == "webhook":
+        return "Removed its binding to a custom webhook."
+    if kind == "pin":
+        return "Removed its PIN dial-in configuration."
+    return "Removed its dial-in configuration."
 
 
 def _print_rows(headers: list[str], rows: list[tuple]) -> None:
@@ -318,8 +370,9 @@ async def list_numbers(organization: str = _org_option()):
 @numbers_cli.command(
     name="bind",
     help="Bind a phone number to an agent, so calls to the number start a session "
-    "with the agent. A number bound to another agent is rebound. A number bound to "
-    "a custom webhook URL needs --force, and one with PIN dial-in must be unbound first.",
+    "with the agent. A number bound to another agent is rebound. Replacing a custom "
+    "webhook URL asks for confirmation unless --force is passed. A number with PIN "
+    "dial-in must be unbound first.",
 )
 @synchronizer.create_blocking
 @requires_login
@@ -334,19 +387,39 @@ async def bind_number(
         "this is set.",
     ),
     force: bool = typer.Option(
-        False, "--force", "-f", help="Replace a custom webhook URL the number is bound to"
+        False,
+        "--force",
+        "-f",
+        help="Bind without asking for confirmation, even to replace a custom webhook URL",
     ),
     organization: str = _org_option(),
 ):
     org = organization or config.get("org")
     org_flag = _org_flag(organization)
 
-    with console.status(
-        f"[dim]Binding {number} to agent '{escape(agent)}'...[/dim]", spinner="dots"
-    ):
-        data, error = await API.bubble_error().telephony_number_bind(
-            org=org, number=number, agent=agent, name_prefix=name_prefix, force=force
+    async def bind(force: bool):
+        with console.status(
+            f"[dim]Binding {number} to agent '{escape(agent)}'...[/dim]", spinner="dots"
+        ):
+            return await API.bubble_error().telephony_number_bind(
+                org=org, number=number, agent=agent, name_prefix=name_prefix, force=force
+            )
+
+    data, error = await bind(force)
+    # PIN dial-in is not offered: binding can't replace it, so the refusal's
+    # hint, to unbind first, stands.
+    if (
+        error
+        and not force
+        and await _confirm_override(
+            error,
+            {
+                CUSTOM_WEBHOOK: f"Replace the custom webhook with agent '{agent}'? "
+                "The CLI can't restore the webhook URL."
+            },
         )
+    ):
+        data, error = await bind(True)
     if error:
         _fail(
             error,
@@ -382,8 +455,8 @@ async def bind_number(
 @numbers_cli.command(
     name="unbind",
     help="Remove a phone number's dial-in configuration, so its calls no longer reach "
-    "an agent. The number stays in the organization. A custom webhook URL or PIN "
-    "dial-in configuration needs --force.",
+    "an agent. The number stays in the organization. Removing a custom webhook URL or "
+    "PIN dial-in configuration asks for confirmation unless --force is passed.",
 )
 @synchronizer.create_blocking
 @requires_login
@@ -393,16 +466,32 @@ async def unbind_number(
         False,
         "--force",
         "-f",
-        help="Also remove a custom webhook URL or PIN dial-in configuration",
+        help="Unbind without asking for confirmation, even to remove a custom webhook URL "
+        "or PIN dial-in configuration",
     ),
     organization: str = _org_option(),
 ):
     org = organization or config.get("org")
 
-    with console.status(f"[dim]Unbinding {number}...[/dim]", spinner="dots"):
-        data, error = await API.bubble_error().telephony_number_unbind(
-            org=org, number=number, force=force
+    async def unbind(force: bool):
+        with console.status(f"[dim]Unbinding {number}...[/dim]", spinner="dots"):
+            return await API.bubble_error().telephony_number_unbind(
+                org=org, number=number, force=force
+            )
+
+    data, error = await unbind(force)
+    if (
+        error
+        and not force
+        and await _confirm_override(
+            error,
+            {
+                CUSTOM_WEBHOOK: "Remove the custom webhook? The CLI can't restore the webhook URL.",
+                PIN_DIALIN: "Remove the PIN dial-in configuration? The CLI can't restore it.",
+            },
         )
+    ):
+        data, error = await unbind(True)
     if error:
         _fail(
             error,
@@ -427,9 +516,10 @@ async def unbind_number(
 
 @numbers_cli.command(
     name="search",
-    help="Search the phone numbers available to buy, by --area-code or by --region "
-    "(not both). A region search can name a --city; an area code search can be "
-    "narrowed with one of --contains, --starts-with and --ends-with.",
+    help="Search the phone numbers available to buy. With no filter, it lists a sample "
+    "of them. Filter by --area-code or --region (not both), by one digit pattern "
+    "(--contains, --starts-with or --ends-with), or by a pattern with either. A region "
+    "search can also name a --city, but then takes no pattern.",
 )
 @synchronizer.create_blocking
 @requires_login
@@ -442,15 +532,25 @@ async def search_numbers(
         "--region",
         help="Two-letter state or province code, e.g. CA (either case). Not with --area-code.",
     ),
-    city: str = typer.Option(None, "--city", help="City, e.g. 'San Francisco'. Needs --region."),
+    city: str = typer.Option(
+        None,
+        "--city",
+        help="City, e.g. 'San Francisco'. Needs --region. Not with a digit pattern.",
+    ),
     contains: str = typer.Option(
-        None, "--contains", help="3 to 7 digits the number contains. Needs --area-code."
+        None,
+        "--contains",
+        help="3 to 7 digits the number contains. Not with --starts-with, --ends-with or --city.",
     ),
     starts_with: str = typer.Option(
-        None, "--starts-with", help="3 to 7 digits the number starts with. Needs --area-code."
+        None,
+        "--starts-with",
+        help="3 to 7 digits the number starts with. Not with --contains, --ends-with or --city.",
     ),
     ends_with: str = typer.Option(
-        None, "--ends-with", help="3 to 7 digits the number ends with. Needs --area-code."
+        None,
+        "--ends-with",
+        help="3 to 7 digits the number ends with. Not with --contains, --starts-with or --city.",
     ),
     organization: str = _org_option(),
 ):
@@ -544,8 +644,9 @@ async def buy_number(
 
 @numbers_cli.command(
     name="release",
-    help="Release one of the organization's phone numbers. A number bought in the last "
-    "14 days can't be released yet. Asks for confirmation unless --force is passed.",
+    help="Release one of the organization's phone numbers. Its binding, if it has one, "
+    "is removed with it. A number bought in the last 14 days can't be released yet. "
+    "Asks for confirmation unless --force is passed.",
 )
 @synchronizer.create_blocking
 @requires_login
@@ -560,8 +661,9 @@ async def release_number(
 
     if not force:
         await _confirm(
-            f"Release {number} from organization '{org}'? Calls to it stop reaching "
-            "your agents, and you may not be able to buy it back."
+            f"Release {number} from organization '{org}'? Its binding, if it has one "
+            "(an agent, a custom webhook or PIN dial-in), is removed with it. You may "
+            "not be able to buy the number back."
         )
 
     with console.status(f"[dim]Releasing {number}...[/dim]", spinner="dots"):
@@ -581,3 +683,11 @@ async def release_number(
         return
     released = data.get("number") or number
     console.success(f"Released {escape(str(released))} from organization '{escape(str(org))}'.")
+    if data.get("dialInConfigRemains"):
+        # The API's message says how to remove what is left.
+        remains = str(data.get("message") or "") or (
+            "The number's dial-in configuration couldn't be removed."
+        )
+        console.print(f"[yellow]Warning: {escape(remains)}[/yellow]")
+    elif data.get("dialin"):
+        console.print(escape(_removed_text(data)))

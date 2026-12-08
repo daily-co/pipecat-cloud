@@ -1427,12 +1427,15 @@ class _API:
 
     @property
     def telephony_number_release(self):
-        """Release one of the organization's phone numbers.
+        """Release one of the organization's phone numbers, and the dial-in
+        configuration it had.
         Args:
             org: Organization ID
             number: the number, in E.164 format
         Returns:
-            Dict with the released number's `id` and `number`.
+            Dict with the released number's `id` and `number`; `dialin`, the
+            configuration it had (null if none); and `dialInConfigRemains`, true
+            when that configuration couldn't be removed, with a `message`.
         """
         return self.create_api_method(self._telephony_number_release)
 
