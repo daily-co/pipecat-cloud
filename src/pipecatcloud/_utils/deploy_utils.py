@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
+from urllib.parse import quote
 
 import toml
 import typer
@@ -19,8 +20,12 @@ from loguru import logger
 
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud.cli import PIPECAT_DEPLOY_CONFIG_PATH
+from pipecatcloud.config import DEFAULT_DASHBOARD_HOST
 from pipecatcloud.constants import KRISP_VIVA_MODELS, KrispVivaAudioFilter
 from pipecatcloud.exception import ConfigFileError
+
+# The values the API accepts for an agent's WhatsApp webhook authentication.
+WHATSAPP_AUTH_MODES = ("none", "token")
 
 DEPLOY_STATUS_MAP = {
     "Unknown": "[dim]Waiting[/dim]",
@@ -339,6 +344,15 @@ class ResourcesConfig:
         return {"cpu": self.cpu, "memory": self.memory}
 
 
+def sandbox_url(dashboard_host: str | None, org: str, agent_name: str) -> str:
+    """Return the dashboard Sandbox URL for an agent.
+
+    Falls back to the default dashboard host if the setting is unset or empty.
+    """
+    host = (dashboard_host or DEFAULT_DASHBOARD_HOST).rstrip("/")
+    return f"{host}/{quote(org, safe='')}/agents/{quote(agent_name, safe='')}/sandbox"
+
+
 def parse_resources_option(value: str) -> "ResourcesConfig":
     """Parse the --resources CLI value ("cpu=2,memory=4Gi") into a ResourcesConfig.
 
@@ -451,6 +465,11 @@ class DeployConfigParams:
     git: GitSourceConfig = field(factory=GitSourceConfig)
     force_redeploy: bool = False
     websocket_auth: str | None = None
+    # How the agent's WhatsApp webhook authenticates callers: "none" or "token"
+    # (the org's public API key). None keeps the field out of the request, and
+    # the API then applies its default, "none". On a deploy of an existing agent
+    # that replaces a stored "token"; see auth_settings_turned_off.
+    whatsapp_auth: str | None = None
     max_session_duration: int | None = None
     # CPU architecture the agent image requires (PCC-1105). Exactly the
     # kubernetes.io/arch vocabulary; omitted = the region's default.
@@ -475,6 +494,11 @@ class DeployConfigParams:
             raise ValueError("Cannot specify both 'agent_profile' and 'resources'")
         if self.architecture is not None and self.architecture not in ("amd64", "arm64"):
             raise ValueError("architecture must be 'amd64' or 'arm64'")
+        if self.whatsapp_auth is not None and self.whatsapp_auth not in WHATSAPP_AUTH_MODES:
+            raise ValueError(
+                f"whatsapp_auth must be one of: {', '.join(WHATSAPP_AUTH_MODES)} "
+                f"(got {self.whatsapp_auth!r})"
+            )
 
     def to_dict(self):
         return {
@@ -492,9 +516,54 @@ class DeployConfigParams:
             "krisp_viva": self.krisp_viva.to_dict() if self.krisp_viva else None,
             "git": self.git.to_dict() if self.git.is_set() else None,
             "websocket_auth": self.websocket_auth,
+            "whatsapp_auth": self.whatsapp_auth,
             "max_session_duration": self.max_session_duration,
             "architecture": self.architecture,
         }
+
+
+def whatsapp_auth_unconfirmed(requested: str | None, deploy_response: dict | None) -> bool:
+    """Whether a deploy asked for WhatsApp token auth that the API did not confirm.
+
+    The API answers a deploy with the saved agent under `service`, and an API
+    that has the feature reports `whatsappAuth` there. An API without it
+    accepts the field and drops it without complaint, so its response has no
+    `whatsappAuth` at all. Only "token" is checked: "none" is what an API
+    without the feature behaves like anyway, so a missing echo costs nothing.
+    A null value (the API could not read the setting back) is not a
+    confirmation either.
+    """
+    if requested != "token":
+        return False
+    service = (deploy_response or {}).get("service")
+    confirmed = service.get("whatsappAuth") if isinstance(service, dict) else None
+    return confirmed != "token"
+
+
+# The auth settings a deploy replaces: each pcc-deploy.toml key and the field
+# the API reports it as on an agent.
+_AUTH_SETTINGS = (
+    ("websocket_auth", "websocketAuth"),
+    ("whatsapp_auth", "whatsappAuth"),
+)
+
+
+def auth_settings_turned_off(params: DeployConfigParams, agent: dict | None) -> list[str]:
+    """The pcc-deploy.toml keys whose "token" auth this deploy turns off.
+
+    A deploy of an existing agent replaces its settings, and the API gives a
+    setting the deploy leaves out its default, "none". So an agent that
+    requires a token stops requiring it once it is deployed from a
+    pcc-deploy.toml without the key. An agent read that doesn't report a
+    setting (an API without it) has nothing to turn off.
+    """
+    if not agent:
+        return []
+    return [
+        key
+        for key, field in _AUTH_SETTINGS
+        if getattr(params, key) is None and agent.get(field) == "token"
+    ]
 
 
 def validate_git_source_combination(config: DeployConfigParams) -> str | None:
@@ -587,6 +656,7 @@ def load_deploy_config_file() -> DeployConfigParams | None:
             "krisp_viva",
             "git",
             "websocket_auth",
+            "whatsapp_auth",
             "max_session_duration",
             "resources",
             "architecture",
@@ -694,6 +764,14 @@ class GitDeployResult:
     superseded_by: str | None = None
 
 
+def git_deploy_succeeded(result: GitDeployResult) -> bool:
+    """Whether the followed deploy attempt finished and succeeded."""
+    return (
+        result.outcome is GitDeployWait.TERMINAL
+        and (result.deploy or {}).get("status") == "succeeded"
+    )
+
+
 async def follow_git_deploy(agent_name: str, org: str | None, commit_sha: str) -> GitDeployResult:
     """Poll an agent's latest deploy attempt until it resolves.
 
@@ -779,7 +857,7 @@ def report_git_deploy_result(
         deploy = result.deploy or {}
         status_value = deploy.get("status")
         commit = deploy.get("commitSha")
-        if status_value == "succeeded":
+        if git_deploy_succeeded(result):
             console.success(
                 f"Deployed '{agent_name}'" + (f" from commit {short_sha(commit)}" if commit else "")
             )

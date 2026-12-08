@@ -14,6 +14,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from pipecatcloud.cli import PANEL_TITLE_ERROR, PANEL_TITLE_SUCCESS, PIPECAT_CLI_NAME
+from pipecatcloud.config import DEFAULT_DASHBOARD_HOST
 
 
 class OutputMode(str, Enum):
@@ -332,7 +333,7 @@ class PipecatConsole(Console):
 
         # Fall back to the documented default if the host is unset or empty,
         # so the rendered link is never `[link=][/link]` or `[link=None]None[/link]`.
-        dashboard = base_config.get("dashboard_host") or "https://pipecat.daily.co"
+        dashboard = base_config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
         body = (
             f"{usage_line}\n"
             "New sessions are being rejected. In-flight sessions continue to run.\n\n"

@@ -34,15 +34,19 @@ from pipecatcloud._utils.deploy_utils import (
     KrispVivaConfig,
     ResourcesConfig,
     ScalingParams,
+    auth_settings_turned_off,
     follow_git_deploy,
+    git_deploy_succeeded,
     interpret_deployment_status,
     parse_resources_option,
     report_git_deploy_result,
+    sandbox_url,
     validate_git_source_combination,
+    whatsapp_auth_unconfirmed,
     with_deploy_config,
 )
 from pipecatcloud._utils.github_utils import short_sha
-from pipecatcloud._utils.log_utils import describe_api_error, describe_body
+from pipecatcloud._utils.log_utils import describe_api_error, describe_body, describe_exception
 from pipecatcloud._utils.regions import (
     get_regions,
     region_error,
@@ -294,6 +298,41 @@ async def _cloud_build_flow(
 # ----- Command
 
 
+async def _org_has_public_key(org: str) -> bool | None:
+    """Whether the organization has an active public API key, or None if that can't be told.
+
+    The API lists revoked keys alongside active ones, so those don't count. The Sandbox needs
+    an active public key. This is a hint after a successful deploy, so a failed lookup is not
+    an error: bubble_error keeps the client from printing one.
+    """
+    try:
+        data, error = await API.bubble_error().api_keys(org=org)
+    except Exception as e:
+        # bubble_error only quiets an error the API answered with. A failure on our side of
+        # the request (a token refresh that can't write the config file, say) still raises,
+        # and it must not turn a deploy that already landed into a failed command.
+        logger.debug(f"Public API key lookup failed: {describe_exception(e)}")
+        return None
+    if error or not isinstance(data, dict):
+        return None
+    return any(not key.get("revoked") for key in data.get("public") or [])
+
+
+async def _sandbox_hint(org: str, sandbox_link: str) -> str:
+    """The Sandbox link for a deployed agent, led by a note if the org has no public key."""
+    key_note = ""
+    if await _org_has_public_key(org) is False:
+        key_note = (
+            "[yellow]The Sandbox needs a public API key. Create one:[/yellow]\n"
+            f"[bold yellow]`{PIPECAT_CLI_NAME} organizations keys create`[/bold yellow]\n\n"
+        )
+    return (
+        f"{key_note}"
+        f"[white]Talk to your agent in the Sandbox:\n[/white]"
+        f"[link={sandbox_link}]{sandbox_link}[/link]"
+    )
+
+
 async def _report_git_first_deploy(params: DeployConfigParams, org: str) -> None:
     """Follow the first deploy of a newly created git-sourced agent.
 
@@ -311,6 +350,12 @@ async def _report_git_first_deploy(params: DeployConfigParams, org: str) -> None
     # superseded it.
     result = await follow_git_deploy(agent_name=params.agent_name or "", org=org, commit_sha="")
     report_git_deploy_result(result, params.agent_name or "", first_deploy=True)
+
+    # Only a first deploy that finished and succeeded: a failed, superseded or still
+    # building one exits or reports above, and has nothing to try yet.
+    if git_deploy_succeeded(result):
+        sandbox_link = sandbox_url(config.get("dashboard_host"), org, params.agent_name or "")
+        console.print(f"\n{await _sandbox_hint(org, sandbox_link)}")
 
 
 async def _deploy(params: DeployConfigParams, org, force: bool = False):
@@ -350,6 +395,17 @@ async def _deploy(params: DeployConfigParams, org, force: bool = False):
                     f"{PIPECAT_CLI_NAME} project deploy {params.agent_name} --github[/bold].[/dim]"
                 )
                 raise typer.Exit(1)
+
+            # Said before the confirmation, so the deploy can still be called off.
+            turned_off = auth_settings_turned_off(params, data)
+            if turned_off:
+                live.stop()
+                for key in turned_off:
+                    console.print(
+                        f"[yellow]Warning: agent '{params.agent_name}' has {key} = \"token\", "
+                        f"and pcc-deploy.toml does not set {key}, so this deploy resets it to "
+                        f'"none". To keep it, add {key} = "token" to pcc-deploy.toml.[/yellow]'
+                    )
 
             if not force:
                 live.stop()
@@ -434,6 +490,16 @@ async def _deploy(params: DeployConfigParams, org, force: bool = False):
         # Surface API warning (e.g. when identical config was deployed without --force)
         if result and result.get("warning"):
             console.print(f"[yellow]Warning: {result['warning']}[/yellow]")
+
+        # An API that predates WhatsApp auth drops the field without an error,
+        # so the deploy succeeds with the webhook left open. Say so; the deploy
+        # itself went through, so this is a warning and not a failure.
+        if whatsapp_auth_unconfirmed(params.whatsapp_auth, result):
+            console.print(
+                '[yellow]Warning: the API did not confirm whatsapp_auth = "token" for this '
+                "agent. An API without this setting ignores it, and the agent's WhatsApp "
+                "webhook then accepts requests without your public API key.[/yellow]"
+            )
 
     # A git-sourced create has no deployment to wait on yet: the API enqueues
     # the first deploy and the worker builds the repo before anything is
@@ -557,6 +623,8 @@ async def _deploy(params: DeployConfigParams, org, force: bool = False):
             )
             raise typer.Exit(1)
 
+    sandbox_link = sandbox_url(config.get("dashboard_host"), org, params.agent_name or "")
+
     if console.json_output:
         console.output_json(
             {
@@ -564,23 +632,14 @@ async def _deploy(params: DeployConfigParams, org, force: bool = False):
                 "deploymentId": active_deployment_id,
                 "ready": is_ready,
                 "available": bool(last_status and last_status.is_available),
+                "sandboxUrl": sandbox_link if is_ready else None,
             }
         )
 
     if is_ready:
-        public_api_key = config.get("default_public_key")
-        extra_message = ""
-        if not public_api_key:
-            extra_message = "\n\n[yellow]Note: if you have not already created a public API key (required to start a session), you can do so by running:\n[/yellow]"
-            extra_message += (
-                f"[bold yellow]`{PIPECAT_CLI_NAME} organizations keys create`[/bold yellow]"
-            )
-
         console.success(
             f"Agent deployment [bold]'{params.agent_name}'[/bold] is ready\n\n"
-            f"[white]Start a session with your new agent by running:\n[/white]"
-            f"[bold]`{PIPECAT_CLI_NAME} project start {params.agent_name}`[/bold]"
-            f"{extra_message}",
+            f"{await _sandbox_hint(org, sandbox_link)}",
             title_extra=f"{'Update' if existing_agent else 'Deployment'} complete",
         )
     elif last_status and last_status.is_available:
@@ -1035,6 +1094,11 @@ def create_deploy_command(app: typer.Typer):
         if partial_config.websocket_auth:
             content_items.append(
                 f"[bold white]WebSocket auth:[/bold white] [green]{partial_config.websocket_auth}[/green]"
+            )
+
+        if partial_config.whatsapp_auth:
+            content_items.append(
+                f"[bold white]WhatsApp auth:[/bold white] [green]{partial_config.whatsapp_auth}[/green]"
             )
 
         content_items.extend(

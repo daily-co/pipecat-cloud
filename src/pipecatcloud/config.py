@@ -9,6 +9,8 @@ import typing
 
 # ---- Constants
 
+DEFAULT_DASHBOARD_HOST = "https://pipecat.daily.co"
+
 
 class _Setting(typing.NamedTuple):
     default: typing.Any = None
@@ -17,7 +19,7 @@ class _Setting(typing.NamedTuple):
 
 _SETTINGS = {
     "api_host": _Setting("https://api.pipecat.daily.co"),
-    "dashboard_host": _Setting("https://pipecat.daily.co"),
+    "dashboard_host": _Setting(DEFAULT_DASHBOARD_HOST),
     "init_zip_url": _Setting(
         "https://github.com/pipecat-ai/pipecat-quickstart/archive/refs/heads/main.zip"
     ),
@@ -67,6 +69,12 @@ _SETTINGS = {
     "service_parent_path": _Setting("/v1/organizations/{org}/services/{service}/parent"),
     "service_previews_path": _Setting("/v1/organizations/{org}/services/{service}/previews"),
     "service_watch_paths_path": _Setting("/v1/organizations/{org}/services/{service}/watch-paths"),
+    # Telephony: the organization's phone numbers, the dial-in binding that
+    # sends a number's calls to an agent, and numbers available to buy.
+    "telephony_phone_numbers_path": _Setting("/v1/organizations/{org}/telephony/phone-numbers"),
+    "telephony_available_phone_numbers_path": _Setting(
+        "/v1/organizations/{org}/telephony/available-phone-numbers"
+    ),
 }
 
 

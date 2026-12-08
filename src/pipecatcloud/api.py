@@ -56,6 +56,15 @@ SECRETS_WRITE_MAX_RETRY_AFTER = 30
 # knows without trying. One that does not is written one field at a time.
 CAPABILITIES_HEADER = "Pipecat-Cloud-Capabilities"
 SECRETS_BULK_WRITE_CAPABILITY = "secrets-bulk-write"
+# Named on every answer from a server with the telephony routes, its 404s
+# included, so a 404 without it comes from a server that lacks them.
+TELEPHONY_NUMBERS_CAPABILITY = "telephony-numbers"
+
+# Failures that mean a request never left this machine: no connection was made
+# (the name did not resolve, the connection was refused or timed out, TLS or the
+# proxy failed) or the URL could not be used. Any other failure without an
+# answer can come after the request was sent.
+_NEVER_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError, aiohttp.InvalidURL)
 
 # Every eval route answers 503 with this code while evals are switched off.
 EVALS_NOT_AVAILABLE_CODE = "EVALS-NOT-AVAILABLE"
@@ -97,6 +106,9 @@ class _API:
         # The capabilities header of the last response, as sent, or None when it
         # had none.
         self.capabilities_header: str | None = None
+        # Whether the last call that got no answer failed before its request was
+        # sent, so it cannot have been carried out. False for every other call.
+        self.request_never_sent: bool = False
         # Whether the server said, on the last `secrets_get`, that it takes
         # several fields of a set in one write. False until it does.
         self.secrets_bulk_write: bool = False
@@ -198,6 +210,7 @@ class _API:
         }
         self.error_status = None
         self.error_retry_after = None
+        self.request_never_sent = not reading_the_answer and isinstance(e, _NEVER_SENT)
 
     # TODO: several auth.py and agent.py calls bypass _base_request() with their
     # own aiohttp.ClientSession(). A longer-term cleanup could route all PCC API
@@ -309,6 +322,7 @@ class _API:
             self.error = None
             self.error_status = None
             self.error_retry_after = None
+            self.request_never_sent = False
             try:
                 result = await method_func(*args, **kwargs)
                 self.bubble_next = False
@@ -377,13 +391,20 @@ class _API:
         self.bubble_next = True
         return self
 
+    def error_retry_after_seconds(self) -> int | None:
+        """The last failed response's `Retry-After`, in seconds, or None when it
+        sent none or a form this client does not read."""
+        return _parse_retry_after(self.error_retry_after)
+
     def no_response(self) -> bool:
         """Whether the last call failed without an answer this client could
         read: the API could not be reached, the connection dropped, the request
         timed out, or the answer stopped part way through its body. A read that
         got no answer simply has none; a write that got no answer may or may not
         have landed, which is what the user has to be told. A failure the server
-        did answer with carries its status, so this is False for it."""
+        did answer with carries its status, so this is False for it. Read
+        `request_never_sent` to tell a request that never left from one that may
+        have landed."""
         return self.error is not None and self.error_status is None
 
     # Auth
@@ -555,12 +576,15 @@ class _API:
         self.secrets_bulk_write = self.last_response_offers_bulk_write()
         return result or None
 
+    def last_response_offers(self, capability: str) -> bool:
+        """Whether the last response named `capability` in its capabilities header.
+        In a rolling update of the API, responses can differ on this."""
+        return capability in [c.strip() for c in (self.capabilities_header or "").split(",")]
+
     def last_response_offers_bulk_write(self) -> bool:
         """Whether the last response came from a server that takes several fields in
-        one write. In a rolling update of the API, responses can differ on this."""
-        return SECRETS_BULK_WRITE_CAPABILITY in [
-            c.strip() for c in (self.capabilities_header or "").split(",")
-        ]
+        one write."""
+        return self.last_response_offers(SECRETS_BULK_WRITE_CAPABILITY)
 
     @property
     def secrets_get(self):
@@ -864,6 +888,9 @@ class _API:
             },
             "forceRedeploy": deploy_config.force_redeploy or None,
             "websocketAuth": deploy_config.websocket_auth,
+            # Left out unless the user set it. The API then applies "none", which
+            # on an existing agent replaces a stored "token"; _deploy warns first.
+            "whatsappAuth": deploy_config.whatsapp_auth,
             "maxSessionDuration": deploy_config.max_session_duration,
             # The field name is `architecture` — the API silently drops
             # unknown keys, so a wrong name here schedules on the region
@@ -1595,6 +1622,154 @@ class _API:
     def eval_bundle_revision_get(self):
         """A revision whole: its files, catalog and how it was checked."""
         return self.create_api_method(self._eval_bundle_revision_get)
+
+    # Telephony
+
+    def _telephony_number_url(self, org: str, number: str) -> str:
+        base = self.construct_api_url("telephony_phone_numbers_path").format(org=org)
+        # An E.164 number starts with "+", which goes in the path as %2B.
+        return f"{base}/{quote(number, safe='')}"
+
+    async def _telephony_request(self, method: str, url: str, **kwargs) -> dict | None:
+        # A refusal is read by whether it carries the telephony capability, so
+        # the last answer's header is cleared first: a request that gets no
+        # answer must not borrow it.
+        self.capabilities_header = None
+        return await self._base_request(method, url, **kwargs)
+
+    async def _telephony_numbers(self, org: str) -> dict:
+        url = self.construct_api_url("telephony_phone_numbers_path").format(org=org)
+        return await self._telephony_request("GET", url) or {}
+
+    @property
+    def telephony_numbers(self):
+        """List the organization's phone numbers, each with its dial-in binding.
+        Args:
+            org: Organization ID
+        Returns:
+            Dict with `data` (the numbers) and `total`.
+        """
+        return self.create_api_method(self._telephony_numbers)
+
+    async def _telephony_number_bind(
+        self,
+        org: str,
+        number: str,
+        agent: str,
+        name_prefix: str | None = None,
+        force: bool = False,
+    ) -> dict:
+        url = f"{self._telephony_number_url(org, number)}/binding"
+        # Only what the caller set goes on the wire: an omitted name prefix
+        # keeps the one the number has.
+        body: dict = {"agent": agent}
+        if name_prefix is not None:
+            body["namePrefix"] = name_prefix
+        if force:
+            body["force"] = True
+        return await self._telephony_request("PUT", url, json=body) or {}
+
+    @property
+    def telephony_number_bind(self):
+        """Bind a phone number to an agent, so its calls start a session with it.
+        Args:
+            org: Organization ID
+            number: the number, in E.164 format
+            agent: the agent's name
+            name_prefix: friendly name for the dial-in configuration (optional)
+            force: replace a custom webhook the number is bound to
+        Returns:
+            Dict with `phoneNumber` and `result` ("created", "updated" or "unchanged").
+        """
+        return self.create_api_method(self._telephony_number_bind)
+
+    async def _telephony_number_unbind(self, org: str, number: str, force: bool = False) -> dict:
+        url = f"{self._telephony_number_url(org, number)}/binding"
+        params = {"force": "true" if force else "false"}
+        return await self._telephony_request("DELETE", url, params=params) or {}
+
+    @property
+    def telephony_number_unbind(self):
+        """Remove a phone number's dial-in configuration. The number stays in
+        the organization.
+        Args:
+            org: Organization ID
+            number: the number, in E.164 format
+            force: also remove a custom webhook or PIN dial-in configuration
+        Returns:
+            Dict with `phoneNumber`.
+        """
+        return self.create_api_method(self._telephony_number_unbind)
+
+    async def _telephony_available_numbers(
+        self,
+        org: str,
+        area_code: str | None = None,
+        region: str | None = None,
+        city: str | None = None,
+        contains: str | None = None,
+        starts_with: str | None = None,
+        ends_with: str | None = None,
+    ) -> dict:
+        url = self.construct_api_url("telephony_available_phone_numbers_path").format(org=org)
+        params = {
+            key: value
+            for key, value in (
+                ("areaCode", area_code),
+                ("region", region),
+                ("city", city),
+                ("contains", contains),
+                ("startsWith", starts_with),
+                ("endsWith", ends_with),
+            )
+            if value is not None
+        }
+        return await self._telephony_request("GET", url, params=params or None) or {}
+
+    @property
+    def telephony_available_numbers(self):
+        """Search the phone numbers available to buy. The API checks which
+        filters may be combined.
+        Args:
+            org: Organization ID
+            area_code, region, city, contains, starts_with, ends_with: filters
+        Returns:
+            Dict with `data`, a list of `{number, region}`.
+        """
+        return self.create_api_method(self._telephony_available_numbers)
+
+    async def _telephony_number_buy(self, org: str, number: str) -> dict:
+        url = self.construct_api_url("telephony_phone_numbers_path").format(org=org)
+        return await self._telephony_request("POST", url, json={"number": number}) or {}
+
+    @property
+    def telephony_number_buy(self):
+        """Buy a phone number for the organization.
+        Args:
+            org: Organization ID
+            number: the number to buy, in E.164 format (required)
+        Returns:
+            Dict with the bought number's `id` and `number`.
+        """
+        return self.create_api_method(self._telephony_number_buy)
+
+    async def _telephony_number_release(self, org: str, number: str) -> dict:
+        url = self._telephony_number_url(org, number)
+        return await self._telephony_request("DELETE", url) or {}
+
+    @property
+    def telephony_number_release(self):
+        """Release one of the organization's phone numbers, and the dial-in
+        configuration it had.
+        Args:
+            org: Organization ID
+            number: the number, in E.164 format
+        Returns:
+            Dict with the released number's `id` and `number`; `dialin`, the
+            configuration it had (null if none); and `dialInConfigRemains`, true
+            when that configuration couldn't be removed, with a `message`.
+        """
+        return self.create_api_method(self._telephony_number_release)
 
     # Builds
 
