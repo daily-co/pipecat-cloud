@@ -689,7 +689,10 @@ _LIFECYCLE_EVENT_COPY = {
 }
 
 
-@project_cli.command(name="sessions", help="List active sessions for an agent")
+@project_cli.command(
+    name="sessions",
+    help="List an agent's most recent sessions, or show one session's details with --id",
+)
 @synchronizer.create_blocking
 @requires_login
 @with_deploy_config
@@ -703,7 +706,7 @@ async def sessions(
         None,
         "--id",
         "-i",
-        help="Session ID to filter by",
+        help="Show the details of one session",
     ),
     end_state: str | None = typer.Option(
         None,
