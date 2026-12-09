@@ -690,7 +690,8 @@ _LIFECYCLE_EVENT_COPY = {
 
 
 @project_cli.command(
-    name="sessions", help="List an agent's sessions, or show one session's details with --id"
+    name="sessions",
+    help="List an agent's most recent sessions, or show one session's details with --id",
 )
 @synchronizer.create_blocking
 @requires_login
