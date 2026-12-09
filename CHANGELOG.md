@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [1.8.0] - 2026-12-09
+
+### Added
+
+- New `pipecat cloud telephony numbers` commands manage your organization's phone numbers: `list` shows each number and the agent or webhook its calls reach, `bind` connects a number to an agent and `unbind` disconnects it, and `search`, `buy` and `release` find, buy and release numbers. Releasing a number also removes its binding. `buy` and `release` ask for confirmation, and so do `bind` and `unbind` before they replace or remove a custom webhook URL or PIN dial-in configuration. `--force` skips the question.
+  (PR [#236](https://github.com/daily-co/pipecat-cloud/pull/236))
+
+- Every session argument type (`SessionArguments` and its `*SessionArguments` subclasses) has a keyword-only `agent_config` field: the agent configuration for the session as text, exactly as Pipecat Cloud delivered it, or `None` when the session has none. A bot reads it as `runner_args.agent_config`; pipecatcloud does not parse it.
+  (PR [#238](https://github.com/daily-co/pipecat-cloud/pull/238))
+
+### Changed
+
+- ⚠️ `pipecat cloud auth whoami` no longer prints the organization's Daily API key. It shows the Daily domain instead, and prints the key only with `--show-daily-key`. Without the flag, `--output json` reports `dailyApiKey.apiKey` as `null`, and a new `dailyDomain` field carries the domain.
+  (PR [#241](https://github.com/daily-co/pipecat-cloud/pull/241))
+
+### Fixed
+
+- `pipecat cloud project sessions --help` now says that the list shows the most recent sessions, including ended ones, and that `--id` shows one session's details. It described the list as active sessions only and `--id` as a filter.
+  (PR [#240](https://github.com/daily-co/pipecat-cloud/pull/240))
+
 ## [1.7.0] - 2026-12-03
 
 ### Added
