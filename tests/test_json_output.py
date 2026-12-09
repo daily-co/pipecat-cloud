@@ -248,19 +248,20 @@ class TestWhoamiJson:
         payload = json.loads(result.stdout)
         assert payload["organization"] == {"name": "test-org", "verbose_name": "Test Org"}
         assert payload["dailyApiKey"] is None
+        assert payload["dailyDomain"] is None
         assert "error" not in payload
 
     _DAILY_KEY = "0123456789abcdef0123456789abcdef"
     _DAILY_DOMAIN = "test-org-domain"
 
-    def _whoami(self, *global_args, whoami_args=()):
+    def _whoami(self, *whoami_args, api_key=_DAILY_KEY):
         from pipecatcloud.api import _API
 
         fake = self._fake_base_request(
             {
                 "/daily": {
                     "dailyOrganization": {"domainName": self._DAILY_DOMAIN},
-                    "apiKey": self._DAILY_KEY,
+                    "apiKey": api_key,
                 },
                 "/users": {"user": {"userId": "u1", "emails": []}},
                 "/organizations": {
@@ -270,26 +271,27 @@ class TestWhoamiJson:
         )
         with patch.object(_API, "_base_request", fake):
             return runner.invoke(
-                entrypoint_cli_typer, [*global_args, "auth", "whoami", *whoami_args]
+                entrypoint_cli_typer, ["--output", "json", "auth", "whoami", *whoami_args]
             )
 
-    def test_json_shows_domain_and_hides_key_by_default(self):
-        result = self._whoami("--output", "json")
+    def test_shows_domain_and_hides_key_by_default(self):
+        result = self._whoami()
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
         assert payload["dailyDomain"] == self._DAILY_DOMAIN
         assert payload["dailyApiKey"]["apiKey"] is None
         assert self._DAILY_KEY not in result.stdout
 
-    def test_plain_shows_domain_and_hides_key_by_default(self):
-        result = self._whoami("--output", "plain")
+    def test_show_daily_key_puts_key_in_api_key_field(self):
+        result = self._whoami("--show-daily-key")
         assert result.exit_code == 0
-        assert self._DAILY_DOMAIN in result.stdout
-        assert self._DAILY_KEY not in result.stdout
-        assert "Daily API Key" not in result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["dailyDomain"] == self._DAILY_DOMAIN
+        assert payload["dailyApiKey"]["apiKey"] == self._DAILY_KEY
 
-    @pytest.mark.parametrize("mode", ["json", "plain"])
-    def test_show_daily_key_prints_it(self, mode):
-        result = self._whoami("--output", mode, whoami_args=["--show-daily-key"])
+    def test_show_daily_key_without_server_key_reports_null(self):
+        result = self._whoami("--show-daily-key", api_key=None)
         assert result.exit_code == 0
-        assert self._DAILY_KEY in result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["dailyDomain"] == self._DAILY_DOMAIN
+        assert payload["dailyApiKey"]["apiKey"] is None

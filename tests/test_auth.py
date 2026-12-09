@@ -299,3 +299,73 @@ class TestLogoutWithoutConfig:
         with patch("pipecatcloud.cli.config.user_config_path", "/nonexistent/path/config.toml"):
             # Should not raise
             remove_user_config()
+
+
+# ---- whoami (text output) ----
+
+
+class TestWhoamiText:
+    """whoami's plain output: the Daily domain always, the key only on request.
+
+    The JSON shape is covered in tests/test_json_output.py.
+    """
+
+    _DAILY_KEY = "0123456789abcdef0123456789abcdef"
+    _DAILY_DOMAIN = "test-org-domain"
+
+    def _whoami(self, *whoami_args, daily=None):
+        from typer.testing import CliRunner
+
+        from pipecatcloud.api import _API
+        from pipecatcloud.cli.entry_point import entrypoint_cli_typer
+
+        if daily is None:
+            daily = {
+                "dailyOrganization": {"domainName": self._DAILY_DOMAIN},
+                "apiKey": self._DAILY_KEY,
+            }
+        responses = {
+            "/daily": daily,
+            "/users": {"user": {"userId": "u1", "emails": []}},
+            "/organizations": {"organizations": [{"name": "test-org", "verboseName": "Test Org"}]},
+        }
+
+        async def fake_base_request(self, method, url, **kwargs):
+            for suffix, value in responses.items():
+                if url.endswith(suffix):
+                    if isinstance(value, Exception):
+                        self.error = {"code": "500", "error": str(value)}
+                        raise value
+                    return value
+            raise AssertionError(f"unexpected URL in test: {url}")
+
+        with patch.object(_API, "_base_request", fake_base_request):
+            return CliRunner().invoke(
+                entrypoint_cli_typer, ["--output", "plain", "auth", "whoami", *whoami_args]
+            )
+
+    def test_shows_domain_and_hides_key_by_default(self):
+        result = self._whoami()
+        assert result.exit_code == 0
+        assert self._DAILY_DOMAIN in result.stdout
+        assert self._DAILY_KEY not in result.stdout
+        assert "Daily API Key" not in result.stdout
+
+    def test_show_daily_key_prints_it(self):
+        result = self._whoami("--show-daily-key")
+        assert result.exit_code == 0
+        assert "Daily API Key" in result.stdout
+        assert self._DAILY_KEY in result.stdout
+
+    def test_daily_lookup_failure_shows_domain_as_not_available(self):
+        result = self._whoami(daily=RuntimeError("daily key unavailable"))
+        assert result.exit_code == 0
+        assert "Daily Domain" in result.stdout
+        assert "N/A" in result.stdout
+
+    def test_show_daily_key_without_server_key_shows_not_available(self):
+        daily = {"dailyOrganization": {"domainName": self._DAILY_DOMAIN}, "apiKey": None}
+        result = self._whoami("--show-daily-key", daily=daily)
+        assert result.exit_code == 0
+        assert "Daily API Key" in result.stdout
+        assert "N/A" in result.stdout
