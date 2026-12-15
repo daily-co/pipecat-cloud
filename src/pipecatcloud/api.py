@@ -182,9 +182,9 @@ class _API:
         # is newer, perhaps another account's: keep it, and use its token.
         with credentials_lock():
             reload_user_config()
-            if cli_config.get("refresh_token") != refresh_token:
+            if cli_config.get("refresh_token", use_env=False) != refresh_token:
                 logger.debug("A newer sign-in was stored during the token refresh; using it")
-                stored = cli_config.get("token")
+                stored = cli_config.get("token", use_env=False)
                 if not stored:
                     return None
                 self.token = stored
