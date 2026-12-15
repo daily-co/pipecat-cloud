@@ -153,9 +153,10 @@ class _API:
         # Inline import: auth.py → cli/api.py → api.py creates a circular
         # dependency at module load time. Importing here (at call time)
         # breaks the cycle.
+        from pipecatcloud._utils.pending_login import credentials_lock
         from pipecatcloud.cli.commands.auth import refresh_access_token
         from pipecatcloud.cli.config import config as cli_config
-        from pipecatcloud.cli.config import update_user_config
+        from pipecatcloud.cli.config import reload_user_config, update_user_config
 
         refresh_token = cli_config.get("refresh_token")
         if not refresh_token:
@@ -169,11 +170,23 @@ class _API:
         new_refresh = tokens.get("refresh_token", refresh_token)
         expires_at = time.time() + tokens.get("expires_in", 86400)
 
-        update_user_config(
-            token=new_token,
-            refresh_token=new_refresh,
-            token_expires_at=expires_at,
-        )
+        # Store it only if the sign-in it refreshed is still the stored one. One
+        # stored meanwhile (`auth login`, or a login finishing in the background)
+        # is newer, perhaps another account's: keep it, and use its token.
+        with credentials_lock():
+            reload_user_config()
+            if cli_config.get("refresh_token") != refresh_token:
+                logger.debug("A newer sign-in was stored during the token refresh; using it")
+                stored = cli_config.get("token")
+                if not stored:
+                    return None
+                self.token = stored
+                return stored
+            update_user_config(
+                token=new_token,
+                refresh_token=new_refresh,
+                token_expires_at=expires_at,
+            )
         self.token = new_token
         return new_token
 

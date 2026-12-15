@@ -87,6 +87,13 @@ class OrganizationRef:
         verbose_name = org.get("verboseName")
         return cls(org["name"], verbose_name if isinstance(verbose_name, str) else None)
 
+    @classmethod
+    def from_json(cls, org: Any) -> "OrganizationRef | None":
+        """The reverse of `to_json`."""
+        if not isinstance(org, dict):
+            return None
+        return cls.from_api({"name": org.get("name"), "verboseName": org.get("verbose_name")})
+
     def to_json(self) -> dict:
         return {"name": self.name, "verbose_name": self.verbose_name}
 

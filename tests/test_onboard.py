@@ -1005,10 +1005,12 @@ class TestLoginWait:
         assert auth.LOGIN_TIMEOUT_SECONDS == 600
 
     def _sign_in_without_answer(self, monkeypatch, result_after: float | None):
-        async def start_callback_server():
+        async def start_callback_server(**_kwargs):
             future = asyncio.get_running_loop().create_future()
             if result_after is not None:
-                asyncio.get_running_loop().call_later(result_after, future.set_result, (None, None))
+                asyncio.get_running_loop().call_later(
+                    result_after, future.set_result, (None, None, "access_denied")
+                )
             runner_ = MagicMock()
             runner_.cleanup = AsyncMock()
             return runner_, 8400, future

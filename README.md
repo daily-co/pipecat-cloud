@@ -39,7 +39,7 @@ To use Pipecat Cloud programmatically (without the CLI), install the package dir
 
 ## Usage
 
-1. Sign up, or sign in to an existing account: `pipecat cloud auth signup` (the same command as `pipecat cloud auth login`). The browser page it opens offers both.
+1. Sign up, or sign in to an existing account: `pipecat cloud auth signup` (the same command as `pipecat cloud auth login`). The browser page it opens offers both. From a coding agent or a script, add `--no-wait`; see [Signing in from a coding agent or a script](#signing-in-from-a-coding-agent-or-a-script).
 
 2. Set up a new account's organization. At a terminal, `auth signup` asks for its ID and name right after you sign in. Elsewhere, run `pipecat cloud auth onboard --org-name <org-id>` after signing in (leave out `--org-name` to generate an ID); add `--trial-code <code>` to redeem a trial code in the same step. An account invited to an organization joins it instead.
 
@@ -48,6 +48,29 @@ To use Pipecat Cloud programmatically (without the CLI), install the package dir
 3. Generate secrets `pipecat cloud secrets set`
 
 4. Build and deploy your agent `pipecat cloud deploy`
+
+### Signing in from a coding agent or a script
+
+`pipecat cloud auth login` waits up to 10 minutes for you to finish in the browser, which is longer than a coding agent or a script can hold a command open. `pipecat cloud auth login --no-wait` (or `auth signup --no-wait`) starts the same browser sign-in, prints its link, and returns at once. A background process finishes the sign-in when you do, and stores it as `auth login` would. Starting another login, using a Personal Access Token, or running `pipecat cloud auth logout` stops a login that is still waiting, whether or not you were signed in before.
+
+Don't share the sign-in link. Whoever finishes signing in with it signs this computer in to their account. When the sign-in finishes, the browser page names the organization this computer is now signed in to.
+
+`pipecat cloud auth status` then says what is left:
+
+- whether a login is waiting (with its link), succeeded, failed (and why) or expired;
+- whether you are signed in, and whether with a browser sign-in or a Personal Access Token. A token in `PIPECAT_TOKEN` is used ahead of a stored sign-in, and the status says when one is set;
+- your organization, or that the account has none yet;
+- whether billing is set up (a card on file or an active trial), and the billing page's link;
+- the command to run next, if any: another login, or `auth onboard` for an account with no organization.
+
+With `--output json` before `auth`, both print one JSON object:
+
+```shell
+pipecat cloud --output json auth login --no-wait
+pipecat cloud --output json auth status
+```
+
+`auth status` exits 0 for every state it can report, so read the answer from its output. It exits 1 only when it can't read the background login's state. `billing` is `null` when it could not be checked, which does not mean billing is missing.
 
 ### Seeing your secret keys
 

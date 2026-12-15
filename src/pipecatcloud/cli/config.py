@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 
 import toml
 
@@ -78,8 +79,34 @@ def _read_user_config():
 user_config = _read_user_config()
 
 
-def _write_user_config(new_config):
-    dir_path = os.path.dirname(user_config_path)
+def reload_user_config() -> None:
+    """Read the credentials file again, for a command that ran long enough for
+    another to change it (a browser sign-in waits up to ten minutes)."""
+    global user_config
+    user_config = _read_user_config()
+
+
+# On Windows a file can't be replaced while another process has it open, and every
+# CLI command reads the credentials file as it starts. Such a read takes moments.
+REPLACE_ATTEMPTS = 20
+REPLACE_RETRY_SECONDS = 0.05
+
+
+def _replace(src: str, dst: str) -> None:
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_RETRY_SECONDS)
+
+
+def write_private_file(path: str, text: str) -> None:
+    """Write a file only its owner can read, atomically: the credentials file,
+    and the background login's state beside it."""
+    dir_path = os.path.dirname(path)
     os.makedirs(dir_path, mode=0o700, exist_ok=True)
 
     # Atomic write: serialize to a temp file in the same directory, fsync,
@@ -92,10 +119,10 @@ def _write_user_config(new_config):
         # mkstemp opens with 0o600 by default — restrictive from creation.
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None  # os.fdopen takes ownership of the fd
-            toml.dump(new_config, f)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, user_config_path)
+        _replace(tmp_path, path)
         tmp_path = None  # rename succeeded, nothing to clean up
     finally:
         if fd is not None:
@@ -105,6 +132,10 @@ def _write_user_config(new_config):
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _write_user_config(new_config):
+    write_private_file(user_config_path, toml.dumps(new_config))
 
 
 def remove_user_config():

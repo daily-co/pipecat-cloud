@@ -7,12 +7,19 @@
 import asyncio
 import base64
 import hashlib
+import html
 import os
+import re
 import secrets
+import sys
 import time
 import urllib.parse
 import webbrowser
-from typing import Any, NoReturn
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal, NoReturn
 
 import aiohttp
 import questionary
@@ -23,12 +30,19 @@ from rich.markup import escape
 from rich.text import Text
 
 from pipecatcloud.__version__ import version as _cli_version
+from pipecatcloud._utils import pending_login
 from pipecatcloud._utils.async_utils import synchronizer
-from pipecatcloud._utils.auth_utils import ONBOARD_COMMAND, requires_login, requires_token
+from pipecatcloud._utils.auth_utils import (
+    ONBOARD_COMMAND,
+    _require_token,
+    requires_login,
+    requires_token,
+)
 from pipecatcloud._utils.console_utils import console, stdin_is_interactive
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud._utils.onboarding_utils import (
     AccountLookupError,
+    BillingStatus,
     OnboardOutcome,
     OrganizationRef,
     TrialCodeResult,
@@ -40,10 +54,12 @@ from pipecatcloud._utils.onboarding_utils import (
     validate_org_name,
     validate_trial_code,
 )
+from pipecatcloud.api import _API
 from pipecatcloud.cli import PIPECAT_CLI_NAME
 from pipecatcloud.cli.api import API
 from pipecatcloud.cli.config import (
     config,
+    reload_user_config,
     remove_user_config,
     update_user_config,
     user_config_path,
@@ -65,6 +81,15 @@ CALLBACK_PATH = "/oauth_callback"
 # How long `auth login` waits for the browser to come back. Signing up takes
 # longer than signing in: an email code to read, a password to choose.
 LOGIN_TIMEOUT_SECONDS = 600
+
+# How long the browser's page waits, after it comes back to a background login,
+# for the sign-in to be stored, so the page can say how it went.
+CALLBACK_PAGE_WAIT_SECONDS = 30.0
+
+LOGIN_COMMAND = f"{PIPECAT_CLI_NAME} auth login"
+STATUS_COMMAND = f"{PIPECAT_CLI_NAME} auth status"
+# The output mode is an option of `pipecat cloud` itself, so it goes first.
+STATUS_JSON_COMMAND = f"{PIPECAT_CLI_NAME} --output json auth status"
 
 
 async def _fetch_oauth_config() -> dict:
@@ -134,6 +159,41 @@ async def _fetch_oidc_discovery(issuer: str) -> dict:
 # ---- Helpers ----
 
 
+@contextmanager
+def _output_to_nowhere() -> Iterator[None]:
+    """Point this process's stdout and stderr, the files themselves, at nothing for
+    a while, then back. A browser launcher inherits them: on Linux, xdg-open and
+    the browser it starts write to them, ahead of a JSON answer, and hold the
+    caller's pipe open for as long as the browser runs."""
+    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        try:
+            if stream is not None:
+                stream.flush()
+        except (OSError, ValueError):
+            pass
+    saved: list[tuple[int, int]] = []
+    devnull = None
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2):
+            try:
+                copy = os.dup(fd)
+            except OSError:
+                continue  # Not open: nothing to keep from the launcher.
+            saved.append((fd, copy))
+            os.dup2(devnull, fd)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        for fd, copy in saved:
+            os.dup2(copy, fd)
+            os.close(copy)
+        if devnull is not None:
+            os.close(devnull)
+
+
 def _open_url(url: str) -> bool:
     try:
         is_wsl = "WSL_DISTRO_NAME" in os.environ or "WSL_INTEROP" in os.environ
@@ -142,15 +202,16 @@ def _open_url(url: str) -> bool:
         if is_wsl and not has_display:
             return False
 
-        browser = webbrowser.get()
-        if isinstance(browser, webbrowser.GenericBrowser) and browser.name not in [
-            "open",
-            "x-www-browser",
-            "xdg-open",
-        ]:
-            return False
+        with _output_to_nowhere():
+            browser = webbrowser.get()
+            if isinstance(browser, webbrowser.GenericBrowser) and browser.name not in [
+                "open",
+                "x-www-browser",
+                "xdg-open",
+            ]:
+                return False
 
-        return browser.open_new_tab(url)
+            return browser.open_new_tab(url)
     except (webbrowser.Error, ImportError, AttributeError):
         return False
 
@@ -196,14 +257,21 @@ def _generate_code_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _callback_page(title: str, message: str, success: bool = True) -> str:
+# How a callback page reads: it went well, it didn't, or it isn't over yet.
+PageTone = Literal["success", "failure", "pending"]
+_PAGE_ICONS: dict[str, tuple[str, str]] = {
+    "success": ("#4ade80", '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>'),
+    "failure": (
+        "#f87171",
+        '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
+    ),
+    "pending": ("#a3a3a3", '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>'),
+}
+
+
+def _callback_page(title: str, message: str, tone: PageTone = "success") -> str:
     """Generate a styled HTML callback page matching the Pipecat Cloud dashboard."""
-    icon_color = "#4ade80" if success else "#f87171"
-    icon_svg = (
-        '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>'
-        if success
-        else '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>'
-    )
+    icon_color, icon_svg = _PAGE_ICONS[tone]
     # Pipecat logo SVG paths (from pipecat.daily.co/logo-light.svg), recolored for dark bg
     logo_svg = (
         '<svg width="48" height="29" viewBox="0 0 158 96" fill="none" xmlns="http://www.w3.org/2000/svg">'
@@ -223,7 +291,7 @@ def _callback_page(title: str, message: str, success: bool = True) -> str:
     )
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} - Pipecat Cloud</title>
+<title>{html.escape(title)} - Pipecat Cloud</title>
 <style>
   body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
          background:#0a0a0a; color:#e5e5e5;
@@ -239,46 +307,105 @@ def _callback_page(title: str, message: str, success: bool = True) -> str:
 <body><div class="card">
   <div class="logo">{logo_svg}</div>
   <div class="status"><svg viewBox="0 0 24 24">{icon_svg}</svg></div>
-  <h1>{title}</h1>
-  <p>{message}</p>
+  <h1>{html.escape(title)}</h1>
+  <p>{html.escape(message)}</p>
 </div></body></html>"""
 
 
 # ---- Localhost callback server ----
 
 
-async def _start_callback_server() -> tuple[Any, int, "asyncio.Future"]:
+# What the callback page shows: a title, a line, and its tone.
+CallbackPage = tuple[str, str, PageTone]
+
+
+def _oauth_error_code(value: str) -> str:
+    """An OAuth error code from the callback's query, reduced to the characters
+    such codes are made of: it reaches the log and the login's state."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "", value)[:64] or "unknown_error"
+
+
+async def _start_callback_server(
+    expected_state: str,
+    avoid_port: int | None = None,
+    page: "asyncio.Future[CallbackPage] | None" = None,
+) -> tuple[Any, int, "asyncio.Future"]:
     """Start a localhost HTTP server for the OAuth callback.
 
-    Tries ports from CALLBACK_PORTS in order, using the first available.
-    Returns (runner, port, result_future).
+    Tries ports from CALLBACK_PORTS in order, using the first available, and
+    `avoid_port` last: the port of a login just replaced, whose link may still be
+    opened. Returns (runner, port, result_future); the result is (code, state,
+    error), where error is the OAuth error code the browser came back with.
+
+    Only a GET for the callback path that carries `expected_state` is the browser
+    coming back (RFC 8252 §8.9), `error` included. Anything else gets a 400 or a
+    404 and the login keeps waiting: a request without that state, one for
+    another host name (a page reaching this port through DNS rebinding), another
+    path or method.
+
+    With `page`, the browser is shown that page once it is set (waiting up to
+    CALLBACK_PAGE_WAIT_SECONDS), so it can say how the sign-in ended, not only
+    that the browser came back.
     """
     from aiohttp import web
 
-    result_future: asyncio.Future[tuple[str | None, str | None]] = (
+    result_future: asyncio.Future[tuple[str | None, str | None, str | None]] = (
         asyncio.get_event_loop().create_future()
     )
+    bound: dict[str, int] = {}
+    expected = expected_state.encode("utf-8")
+
+    def refused(status: int, title: str, message: str) -> web.Response:
+        return web.Response(
+            status=status,
+            text=_callback_page(title, message, "failure"),
+            content_type="text/html",
+        )
 
     async def handle_callback(request: web.Request) -> web.Response:
+        port = bound.get("port")
+        if (request.host or "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            return refused(400, "Bad request", "This address answers only its own sign-in.")
+        state = request.query.get("state") or ""
+        if not secrets.compare_digest(state.encode("utf-8"), expected):
+            return refused(
+                400,
+                "This isn't the sign-in that is waiting",
+                "Use the newest sign-in link from the Pipecat Cloud CLI.",
+            )
         code = request.query.get("code")
         error = request.query.get("error")
-        state = request.query.get("state")
 
         if error:
+            error = _oauth_error_code(error)
             logger.debug(f"OAuth callback received error: {error}")
             if not result_future.done():
-                result_future.set_result((None, None))
+                result_future.set_result((None, state, error))
+        elif not result_future.done():
+            result_future.set_result((code, state, None))
+
+        if page is not None:
+            try:
+                title, message, tone = await asyncio.wait_for(
+                    asyncio.shield(page), CALLBACK_PAGE_WAIT_SECONDS
+                )
+            except TimeoutError:
+                title, message, tone = (
+                    "Still signing in",
+                    f"Run {STATUS_COMMAND} to see how it went.",
+                    "pending",
+                )
+            return web.Response(text=_callback_page(title, message, tone), content_type="text/html")
+
+        if error:
             return web.Response(
                 text=_callback_page(
                     "Authentication failed",
                     "Something went wrong. Please try again.",
-                    success=False,
+                    "failure",
                 ),
                 content_type="text/html",
             )
-
-        if not result_future.done():
-            result_future.set_result((code, state))
         return web.Response(
             text=_callback_page(
                 "Authentication successful", "You can close this tab and return to your terminal."
@@ -286,18 +413,27 @@ async def _start_callback_server() -> tuple[Any, int, "asyncio.Future"]:
             content_type="text/html",
         )
 
+    async def not_found(_request: web.Request) -> web.Response:
+        return web.Response(status=404, text="Not found")
+
     app = web.Application()
-    app.router.add_get(CALLBACK_PATH, handle_callback)
+    app.router.add_get(CALLBACK_PATH, handle_callback, allow_head=False)
+    # Everything else, HEAD on the callback path included.
+    app.router.add_route("*", "/{tail:.*}", not_found)
 
     runner = web.AppRunner(app)
     await runner.setup()
 
     # Try each port in order. Developers often have services on common ports,
     # so we use a less-common range and try multiple.
-    for port in CALLBACK_PORTS:
+    ports = [p for p in CALLBACK_PORTS if p != avoid_port]
+    if avoid_port in CALLBACK_PORTS:
+        ports.append(avoid_port)
+    for port in ports:
         try:
             site = web.TCPSite(runner, CALLBACK_HOST, port)
             await site.start()
+            bound["port"] = port
             return runner, port, result_future
         except OSError:
             continue
@@ -309,7 +445,44 @@ async def _start_callback_server() -> tuple[Any, int, "asyncio.Future"]:
     )
 
 
+# ---- Authorization URL ----
+
+
+def _redirect_uri(port: int) -> str:
+    return f"http://{CALLBACK_HOST}:{port}{CALLBACK_PATH}"
+
+
+def _authorize_url(
+    authorize_endpoint: str,
+    client_id: str,
+    scopes: str,
+    redirect_uri: str,
+    code_challenge: str,
+    state: str,
+) -> str:
+    params = urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "scope": scopes,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+    )
+    return f"{authorize_endpoint}?{params}"
+
+
 # ---- Token exchange & refresh ----
+
+
+class TokenExchangeError(RuntimeError):
+    """The token endpoint refused the code. `status` is its HTTP status."""
+
+    def __init__(self, status: int, body: str):
+        super().__init__(f"Token exchange failed ({status}): {body}")
+        self.status = status
 
 
 async def _exchange_code(
@@ -330,7 +503,7 @@ async def _exchange_code(
         ) as resp:
             if resp.status != 200:
                 body = await resp.text()
-                raise RuntimeError(f"Token exchange failed ({resp.status}): {body}")
+                raise TokenExchangeError(resp.status, body)
             return await resp.json()
 
 
@@ -397,6 +570,29 @@ def _fail(
     raise typer.Exit(exit_code)
 
 
+def _could_not_stop(e: pending_login.PendingLoginError) -> str:
+    message = (
+        f"Could not stop the login waiting in the background ({escape(e.description)}), "
+        "so it could still sign this computer in."
+    )
+    if e.lock_unsupported:
+        return (
+            f"{message} File locks don't work where your Pipecat Cloud config is stored. "
+            f"Delete [bold]{escape(pending_login.state_path())}[/bold] and try again."
+        )
+    return f"{message} Try again in a moment, or check on it with [bold]{STATUS_COMMAND}[/bold]."
+
+
+def _stop_background_login() -> pending_login.LoginState | None:
+    """Stop a login waiting in the background, before a sign-in that replaces it.
+    Returns the login stopped. Exits when it can't be stopped: it could otherwise
+    finish later and replace the new sign-in."""
+    try:
+        return pending_login.cancel_pending_login()
+    except pending_login.PendingLoginError as e:
+        _fail(_could_not_stop(e), "state_unavailable")
+
+
 def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoReturn:
     """Report organizations that could not be read. `signed_in` is for `login`,
     whose sign-in is stored by then: the JSON says so beside the error."""
@@ -433,34 +629,30 @@ async def _sign_in() -> dict:
     client_id = oauth_config["client_id"]
     scopes = oauth_config["scopes"]
 
+    # A login waiting in the background would otherwise finish too, as whichever
+    # account its link signs in to. Its port goes last, in case its link is used.
+    stopped = _stop_background_login()
+
+    # Generate PKCE verifier + challenge, and the state the callback must carry.
+    code_verifier = _generate_code_verifier()
+    code_challenge = _generate_code_challenge(code_verifier)
+    state = secrets.token_urlsafe(32)
+
     # Start callback server on the first available port.
     try:
-        runner, port, result_future = await _start_callback_server()
+        runner, port, result_future = await _start_callback_server(
+            expected_state=state, avoid_port=stopped.port if stopped else None
+        )
     except RuntimeError as e:
         console.error(str(e))
         raise typer.Exit(1)
 
-    redirect_uri = f"http://{CALLBACK_HOST}:{port}{CALLBACK_PATH}"
+    redirect_uri = _redirect_uri(port)
 
     try:
-        # Generate PKCE verifier + challenge
-        code_verifier = _generate_code_verifier()
-        code_challenge = _generate_code_challenge(code_verifier)
-        state = secrets.token_urlsafe(32)
-
-        # Build authorization URL
-        params = urllib.parse.urlencode(
-            {
-                "response_type": "code",
-                "client_id": client_id,
-                "redirect_uri": redirect_uri,
-                "scope": scopes,
-                "code_challenge": code_challenge,
-                "code_challenge_method": "S256",
-                "state": state,
-            }
+        authorize_url = _authorize_url(
+            authorize_url_base, client_id, scopes, redirect_uri, code_challenge, state
         )
-        authorize_url = f"{authorize_url_base}?{params}"
 
         # Open browser
         console.print("[dim]Opening browser for authentication...[/dim]")
@@ -476,7 +668,7 @@ async def _sign_in() -> dict:
 
         # Wait for callback
         try:
-            auth_code, returned_state = await asyncio.wait_for(
+            auth_code, returned_state, _error = await asyncio.wait_for(
                 result_future, timeout=LOGIN_TIMEOUT_SECONDS
             )
         except TimeoutError:
@@ -508,43 +700,172 @@ async def _sign_in() -> dict:
         await runner.cleanup()
 
 
-@synchronizer.create_blocking
-async def login():
-    active_org = config.get("org")
+@dataclass(frozen=True)
+class _SignIn:
+    """A browser sign-in's tokens, and the account's organizations read with them."""
 
-    tokens = await _sign_in()
+    # Kept out of the repr, so no log line or traceback can show them.
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    expires_at: float
+    # None when they could not be read; then `lookup_error` says why.
+    organizations: list[OrganizationRef] | None
+    lookup_error: AccountLookupError | None = None
 
+
+async def _read_new_sign_in(tokens: dict) -> _SignIn:
+    """Read the account a token answer signs in to. Stores nothing, so a
+    background login can check it is still the current one before storing."""
     access_token = tokens["access_token"]
     # An answer without a refresh token must not leave the previous sign-in's in
     # place: the client would refresh with it, as whichever account it was.
     refresh_token = tokens.get("refresh_token") or ""
-    expires_in = tokens.get("expires_in", 86400)
-    token_expires_at = time.time() + expires_in
-
-    # Store the sign-in before reading the account: the API client refreshes a
-    # token by the expiry stored with it, and an account with no organization
-    # yet keeps its sign-in too, to set one up with. The active organization is
-    # changed only once the new account's list is read: set from it, or removed
-    # when the account has none. If the list can't be read it stays as it was;
-    # should it belong to another account, the API refuses it.
-    update_user_config(
-        token=access_token,
-        refresh_token=refresh_token,
-        token_expires_at=token_expires_at,
-    )
-    API.token = access_token
-
+    expires_at = time.time() + tokens.get("expires_in", 86400)
+    # A client holding only the new token. The CLI's own client refreshes the
+    # stored sign-in once the expiry stored with it has passed, and would then
+    # read the previous sign-in's account.
+    client = _API(access_token)
     try:
-        with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
-            organizations = await list_account_organizations(API)
+        organizations = await list_account_organizations(client)
     except AccountLookupError as e:
-        _fail_account_lookup(e, signed_in=True)
+        return _SignIn(access_token, refresh_token, expires_at, None, e)
+    return _SignIn(access_token, refresh_token, expires_at, organizations)
+
+
+def _store_sign_in(sign_in: _SignIn) -> OrganizationRef | None:
+    """Store the sign-in, `auth login`'s and a background login's alike, with the
+    active organization: the one already active if the account has it, else its
+    first; none when the account has none. When the list could not be read it
+    stays as it was; should it belong to another account, the API refuses it.
+    Returns the organization made active."""
+    # Another command may have changed the file while the browser was open.
+    reload_user_config()
+    previous = config.get("org")
+    chosen = None
+    if sign_in.organizations:
+        chosen = next(
+            (o for o in sign_in.organizations if o.name == previous), sign_in.organizations[0]
+        )
+    update_user_config(
+        token=sign_in.access_token,
+        refresh_token=sign_in.refresh_token,
+        token_expires_at=sign_in.expires_at,
+        active_org=chosen.name if chosen else None,
+        clear_active_org=sign_in.organizations == [],
+    )
+    API.token = sign_in.access_token
+    return chosen
+
+
+def _iso(timestamp: float | None) -> str | None:
+    if timestamp is None:
+        return None
+    moment = datetime.fromtimestamp(timestamp, tz=UTC)
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _clock(timestamp: float) -> str:
+    """A time of day in the local time zone, as people read it."""
+    return datetime.fromtimestamp(timestamp).astimezone().strftime("%H:%M %Z").strip()
+
+
+async def _start_background_login() -> None:
+    """`auth login --no-wait`: hand the browser sign-in to a background process
+    (see `pending_login`) and return as soon as it is waiting."""
+    try:
+        oauth_config = await _fetch_oauth_config()
+        oidc = await _fetch_oidc_discovery(oauth_config["issuer"])
+    except Exception as e:
+        _fail(
+            f"Failed to fetch authentication configuration: {escape(str(e))}",
+            "auth_config_unavailable",
+        )
+
+    params = {
+        "protocol": pending_login.WAITER_PROTOCOL,
+        "authorize_endpoint": oidc["authorization_endpoint"],
+        "token_endpoint": oidc["token_endpoint"],
+        "client_id": oauth_config["client_id"],
+        "scopes": oauth_config["scopes"],
+        "timeout_seconds": LOGIN_TIMEOUT_SECONDS,
+    }
+    # One background login at a time: a new one replaces any still waiting.
+    stopped = _stop_background_login()
+    params["avoid_port"] = stopped.port if stopped else None
+    with console.status("[dim]Starting the login...[/dim]", spinner="dots"):
+        try:
+            started: dict | pending_login.WaiterStartError = pending_login.start_waiter(params)
+        except pending_login.WaiterStartError as e:
+            started = e
+    if isinstance(started, pending_login.WaiterStartError):
+        _fail(
+            f"Could not start the login in the background: {escape(started.message)}\n"
+            f"To sign in here instead, run [bold]{LOGIN_COMMAND}[/bold] without --no-wait.",
+            started.reason,
+        )
+
+    url = str(started["url"])
+    started_at = float(started["started_at"])
+    expires_at = float(started["expires_at"])
+    opened = _open_url(url)
+
+    if console.json_output:
+        console.output_json(
+            {
+                "status": "pending",
+                "url": url,
+                "started_at": _iso(started_at),
+                "expires_at": _iso(expires_at),
+                "opened_browser": opened,
+                "check_command": STATUS_JSON_COMMAND,
+            }
+        )
+        return
+
+    if opened:
+        console.print(
+            "Opened your browser to sign in, or sign up for a new account. "
+            "If it didn't open, use this link:"
+        )
+    else:
+        console.print("Open this link in a browser to sign in, or sign up for a new account:")
+    console.print(url, markup=False, highlight=False, soft_wrap=True)
+    console.print(
+        f"\nThe login finishes in the background. It waits up to "
+        f"{_minutes(LOGIN_TIMEOUT_SECONDS)}, until {_clock(expires_at)}. Check on it with:\n"
+        f"  [bold]{STATUS_COMMAND}[/bold]"
+    )
+
+
+@synchronizer.create_blocking
+async def login(
+    no_wait: bool = typer.Option(
+        False,
+        "--no-wait",
+        help="Return at once and finish the browser sign-in in the background, for coding "
+        f"agents and scripts. Check on it with '{STATUS_COMMAND}'.",
+    ),
+):
+    if no_wait:
+        await _start_background_login()
+        return
+
+    tokens = await _sign_in()
+
+    # Read the account before storing anything, then store the sign-in and the
+    # active organization together. An account with no organization yet keeps
+    # its sign-in too, to set one up with.
+    with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
+        sign_in = await _read_new_sign_in(tokens)
+    # Ordered with a token refresh another command may be making.
+    with pending_login.credentials_lock():
+        chosen = _store_sign_in(sign_in)
+    if sign_in.lookup_error is not None:
+        _fail_account_lookup(sign_in.lookup_error, signed_in=True)
 
     stored = f"[dim]Account details stored to [magenta]{user_config_path}[/magenta][/dim]"
 
-    if organizations:
-        chosen = next((o for o in organizations if o.name == active_org), organizations[0])
-        update_user_config(active_org=chosen.name)
+    if chosen is not None:
         if console.json_output:
             console.output_json(
                 {"signed_in": True, "organization": chosen.to_json(), "next_command": None}
@@ -555,7 +876,6 @@ async def login():
         )
         return
 
-    update_user_config(clear_active_org=True)
     next_command = f"{ONBOARD_COMMAND} --org-name <org-id>"
 
     # Signed in, and the account has no organization yet: a new account. At a
@@ -873,10 +1193,13 @@ def _trial_code_line(result: TrialCodeResult) -> str:
 
 
 def _billing_lines(outcome: OnboardOutcome) -> str:
+    return _billing_text(outcome.billing, outcome.billing_url)
+
+
+def _billing_text(billing: BillingStatus | None, billing_url: str) -> str:
     # An instruction, not a forecast: the API checks billing only for the sessions
     # that need it (those that create a Daily room, and telephony), not for every one.
-    url = escape(outcome.billing_url)
-    billing = outcome.billing
+    url = escape(billing_url)
     if billing is None:
         return (
             "Could not check whether billing is set up. If it isn't, add a card or redeem "
@@ -959,13 +1282,271 @@ async def onboard(
     _render_onboard_outcome(outcome)
 
 
+# ----- Status -----
+
+
+@dataclass
+class _AuthStatus:
+    """What `auth status` reports: whatever is left between this machine and
+    starting sessions, so a coding agent can tell the developer what to do next."""
+
+    # The last background login (`login --no-wait`), or None when there is none.
+    login: pending_login.LoginState | None
+    # Whether the CLI holds a sign-in the API accepts; None when it could not tell.
+    signed_in: bool | None
+    auth_method: str | None  # "oauth" (a browser sign-in) or "pat"
+    # "environment" when PIPECAT_TOKEN is set: commands use it ahead of the
+    # stored sign-in, whatever a login stores.
+    token_source: str | None
+    # The organization commands act on: the active one, else the account's first.
+    organization: OrganizationRef | None
+    has_org: bool | None
+    billing: BillingStatus | None
+    billing_url: str | None
+    next_command: str | None
+    # Why `signed_in` or `has_org` is not what it seems: the API refused the
+    # sign-in, or could not be asked.
+    account_error: dict | None
+
+    def login_json(self) -> dict:
+        login = self.login
+        if login is None:
+            return {
+                "status": "none",
+                "url": None,
+                "started_at": None,
+                "expires_at": None,
+                "finished_at": None,
+                "reason": None,
+                "message": None,
+            }
+        return {
+            "status": login.status,
+            "url": login.url if login.status == "pending" else None,
+            "started_at": _iso(login.started_at),
+            "expires_at": _iso(login.expires_at),
+            "finished_at": _iso(login.finished_at),
+            "reason": login.reason,
+            "message": login.message,
+        }
+
+    def to_json(self) -> dict:
+        return {
+            "login": self.login_json(),
+            "signed_in": self.signed_in,
+            "auth_method": self.auth_method,
+            "token_source": self.token_source,
+            "organization": self.organization.to_json() if self.organization else None,
+            "has_org": self.has_org,
+            "billing": self.billing.to_json() if self.billing else None,
+            "billing_url": self.billing_url,
+            "next_command": self.next_command,
+            "account_error": self.account_error,
+        }
+
+
+def _lookup_error_json(e: AccountLookupError) -> dict:
+    if e.unauthorized:
+        return {
+            "reason": "unauthorized",
+            "status": e.status,
+            "message": "The API refused the token.",
+        }
+    message = e.error.get("error") if isinstance(e.error, dict) else None
+    if not isinstance(message, str) or not message:
+        message = f"The API answered {e.status}." if e.status else "The API could not be reached."
+    return {"reason": "unavailable", "status": e.status, "message": message}
+
+
+async def _read_auth_status() -> _AuthStatus:
+    login = pending_login.current_login()
+
+    # A background login may have stored a sign-in since this process started.
+    reload_user_config()
+    token = config.get("token") or None
+    API.token = token
+    token_source = None
+    if token:
+        token_source = "environment" if os.environ.get("PIPECAT_TOKEN") else "stored"
+    is_pat = bool(token and token.startswith("pcc_pat_"))
+    auth_method = None if not token else ("pat" if is_pat else "oauth")
+
+    signed_in: bool | None = False
+    organizations: list[OrganizationRef] | None = None
+    account_error = None
+    # The CLI's client refreshes an expired sign-in first. While a login waits,
+    # the stored token is read as it is: a refresh could land after the waiter
+    # stores the new sign-in, and put the old account's token back.
+    pending = login is not None and login.status == "pending"
+    client = _API(token) if pending else API
+    if token and pending and API._is_token_expired():
+        signed_in = None
+        account_error = {
+            "reason": "not_checked",
+            "status": None,
+            "message": "The stored sign-in has expired. It isn't refreshed while a login is "
+            "waiting, which would replace it.",
+        }
+    elif token:
+        try:
+            organizations = await list_account_organizations(client)
+            signed_in = True
+        except AccountLookupError as e:
+            account_error = _lookup_error_json(e)
+            signed_in = False if e.unauthorized else None
+
+    organization = None
+    active = config.get("org")
+    if signed_in is not False:
+        if organizations is not None:
+            if active:
+                organization = next(
+                    (o for o in organizations if o.name == active), OrganizationRef(active)
+                )
+            elif organizations:
+                organization = organizations[0]
+        elif active:
+            organization = OrganizationRef(active)
+    has_org = None if organizations is None else bool(organizations)
+
+    billing = None
+    billing_url = None
+    if organization is not None:
+        if signed_in:
+            billing = await fetch_billing_status(client, organization.name)
+        billing_url = billing_link(organization.name, billing, config.get("dashboard_host"))
+
+    next_command = None
+    if login is not None and login.status == "pending":
+        pass  # The browser is the next step; `login.url` is where.
+    elif signed_in is False:
+        # A token from the environment is used whatever a login stores.
+        if token_source != "environment":
+            # After a background login, another: a command that waits for the
+            # browser would outlast the shell of whatever runs it.
+            next_command = f"{LOGIN_COMMAND} --no-wait" if login is not None else LOGIN_COMMAND
+    elif signed_in and has_org is False:
+        # Onboarding takes a browser sign-in only.
+        next_command = LOGIN_COMMAND if is_pat else f"{ONBOARD_COMMAND} --org-name <org-id>"
+
+    return _AuthStatus(
+        login=login,
+        signed_in=signed_in,
+        auth_method=auth_method,
+        token_source=token_source,
+        organization=organization,
+        has_org=has_org,
+        billing=billing,
+        billing_url=billing_url,
+        next_command=next_command,
+        account_error=account_error,
+    )
+
+
+def _render_auth_status(report: _AuthStatus) -> None:
+    login = report.login
+    if login is not None:
+        if login.status == "pending" and login.expires_at is not None:
+            console.print(
+                f"[bold]Login:[/bold] waiting for the browser until {_clock(login.expires_at)}. "
+                "Open this link to sign in, or sign up for a new account:"
+            )
+            console.print(login.url or "", markup=False, highlight=False, soft_wrap=True)
+        elif login.status == "succeeded":
+            when = f" at {_clock(login.finished_at)}" if login.finished_at else ""
+            console.print(f"[bold]Login:[/bold] succeeded{when}.")
+        else:
+            words = "expired" if login.status == "expired" else "failed"
+            detail = f" {escape(login.message)}" if login.message else ""
+            console.print(f"[bold]Login:[/bold] {words}.{detail}")
+
+    method = "a Personal Access Token" if report.auth_method == "pat" else "a browser sign-in"
+    source = " from PIPECAT_TOKEN" if report.token_source == "environment" else ""
+    if report.signed_in:
+        console.print(f"[bold]Signed in:[/bold] yes, with {method}{source}.")
+    elif report.signed_in is False and report.token_source is None:
+        console.print("[bold]Signed in:[/bold] no.")
+    elif report.signed_in is False:
+        console.print(f"[bold]Signed in:[/bold] no. The API refused {method}{source}.")
+    else:
+        message = (report.account_error or {}).get("message") or ""
+        console.print(f"[bold]Signed in:[/bold] could not check. {escape(message)}")
+
+    if report.signed_in is not False:
+        if report.has_org is False:
+            console.print("[bold]Organization:[/bold] none yet.")
+        elif report.organization is not None:
+            console.print(f"[bold]Organization:[/bold] {_org_label(report.organization)}")
+    if report.signed_in and report.organization is not None and report.billing_url:
+        console.print(_billing_text(report.billing, report.billing_url))
+
+    if report.token_source == "environment":
+        console.print(
+            "[dim]PIPECAT_TOKEN is set, so commands use it rather than a stored sign-in.[/dim]"
+        )
+    if login is not None and login.status == "pending":
+        console.print(
+            "\n[bold]Next:[/bold] finish the sign-in in the browser, then check again with "
+            f"[bold]{STATUS_COMMAND}[/bold]."
+        )
+    elif report.next_command:
+        console.print(f"\n[bold]Next:[/bold] [bold]{report.next_command}[/bold]")
+        if report.next_command.startswith(ONBOARD_COMMAND):
+            console.print("[dim]Leave out --org-name for a generated ID.[/dim]")
+    elif report.signed_in is False and report.token_source == "environment":
+        console.print("\n[bold]Next:[/bold] replace or unset PIPECAT_TOKEN.")
+
+
+@auth_cli.command(
+    name="status",
+    help="Show where signing in stands: a login waiting in the background (from "
+    "'auth login --no-wait'), whether you are signed in, your organization, whether "
+    "billing is set up, and what to run next. It exits 0 for every state it can report, "
+    "and 1 only when it can't read the background login's state. For JSON, run "
+    f"'{STATUS_JSON_COMMAND}'.",
+)
+@synchronizer.create_blocking
+async def status():
+    try:
+        with console.status("[dim]Checking your sign-in...[/dim]", spinner="dots"):
+            report = await _read_auth_status()
+    except (OSError, TimeoutError) as e:
+        _fail(
+            f"Could not read the background login's state ({escape(describe_exception(e))}).",
+            "login_state_unavailable",
+        )
+    if console.json_output:
+        console.output_json(report.to_json())
+        return
+    _render_auth_status(report)
+
+
 # ----- Logout -----
 
 
-@auth_cli.command(name="logout", help="Logout from Pipecat Cloud")
+@auth_cli.command(
+    name="logout",
+    help="Logout from Pipecat Cloud. Also stops a login waiting in the background.",
+)
 @synchronizer.create_blocking
-@requires_token
 async def logout():
+    # First, and whether or not a sign-in is stored: a login waiting in the
+    # background would sign this computer back in.
+    not_stopped: pending_login.PendingLoginError | None = None
+    try:
+        stopped = pending_login.cancel_pending_login()
+    except pending_login.PendingLoginError as e:
+        stopped, not_stopped = None, e
+    if config.get("token") is None:
+        if not_stopped is not None:
+            _fail(_could_not_stop(not_stopped), "state_unavailable")
+        if stopped is not None:
+            console.success("Stopped the login waiting in the background. No sign-in was stored.")
+            return
+        _require_token()
+    if stopped is not None:
+        console.print("Stopped the login waiting in the background.")
+
     refresh_token = config.get("refresh_token")
     revocation_succeeded = False
 
@@ -1001,7 +1582,9 @@ async def logout():
                 )
 
     with console.status("[dim]Removing credentials...[/dim]", spinner="dots"):
-        remove_user_config()
+        # Ordered with a token refresh another command may be storing.
+        with pending_login.credentials_lock():
+            remove_user_config()
 
     if revocation_succeeded:
         console.success("Logged out and session revoked.")
@@ -1015,6 +1598,8 @@ async def logout():
             "User credentials for Pipecat Cloud removed. Please sign out via dashboard to fully revoke session.",
             subtitle=f"[dim]Please visit:[/dim] {config.get('dashboard_host')}/sign-out",
         )
+    if not_stopped is not None:
+        _fail(_could_not_stop(not_stopped), "state_unavailable")
 
 
 # ----- Use PAT -----
@@ -1045,13 +1630,18 @@ async def _use_pat_impl(token: str):
         console.error("Invalid or expired token.")
         raise typer.Exit(1)
 
-    # Store PAT — clear OAuth-specific fields since they don't apply
-    update_user_config(
-        token=token,
-        active_org=account_name,
-        refresh_token="",
-        token_expires_at=0,
-    )
+    # A browser login waiting in the background would replace it.
+    _stop_background_login()
+
+    # Store PAT — clear OAuth-specific fields since they don't apply. Ordered
+    # with a token refresh another command may be storing.
+    with pending_login.credentials_lock():
+        update_user_config(
+            token=token,
+            active_org=account_name,
+            refresh_token="",
+            token_expires_at=0,
+        )
 
     console.success(
         f"Authenticated via PAT. Active organization: [bold]{account_name}[/bold]\n"
