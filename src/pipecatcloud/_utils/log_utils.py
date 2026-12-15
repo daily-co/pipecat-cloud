@@ -15,6 +15,7 @@ not logged at all: they carry the token.
 
 import errno
 import socket
+import ssl
 
 
 def describe_url(url: str) -> str:
@@ -35,6 +36,10 @@ def _os_error_number(exc: BaseException) -> tuple[int, bool] | None:
     """The OS error number an exception carries, or else the one it was raised
     from (aiohttp re-raises a failed write without one), and whether it is an
     errno: a failed name lookup carries the resolver's own code instead."""
+    if isinstance(exc, ssl.SSLError) or isinstance(exc.__cause__, ssl.SSLError):
+        # A TLS error's number is OpenSSL's kind of failure, not an errno, and
+        # aiohttp copies it onto the errors it raises from one.
+        return None
     for source in (exc, exc.__cause__):
         if isinstance(source, OSError) and isinstance(source.errno, int):
             lookup = isinstance(source, socket.gaierror) or isinstance(

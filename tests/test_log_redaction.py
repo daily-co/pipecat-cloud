@@ -14,6 +14,7 @@ import ast
 import errno
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -552,6 +553,24 @@ class TestDescriptions:
         assert describe_exception(failed) == (
             f"ClientConnectorDNSError (lookup error {socket.EAI_NONAME})"
         )
+
+    def test_a_tls_error_is_its_type_not_an_errno(self):
+        # OpenSSL's kind of failure (1 is SSL_ERROR_SSL, 8 SSL_ERROR_EOF), which
+        # would read as EPERM and ENOEXEC.
+        verify = ssl.SSLCertVerificationError(1, "v")
+        assert describe_exception(verify) == "SSLCertVerificationError"
+        # As aiohttp raises them: the number copied on, the TLS error as the cause.
+        failed = aiohttp.ClientConnectorCertificateError(MagicMock(), verify)
+        failed.__cause__ = verify
+        assert describe_exception(failed) == "ClientConnectorCertificateError"
+        eof = ssl.SSLEOFError(8, "v")
+        failed = aiohttp.ClientConnectorSSLError(MagicMock(), eof)
+        failed.__cause__ = eof
+        assert describe_exception(failed) == "ClientConnectorSSLError"
+        # A failed write over TLS, with the TLS error's number on it.
+        wrapped = aiohttp.ClientOSError(1, "v")
+        wrapped.__cause__ = ssl.SSLError(1, "v")
+        assert describe_exception(wrapped) == "ClientOSError"
 
     def test_an_errno_only_on_the_cause_is_taken_from_it(self):
         wrapped = aiohttp.ClientOSError(None, "v")

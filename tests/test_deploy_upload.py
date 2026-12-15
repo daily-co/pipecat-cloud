@@ -2,13 +2,18 @@
 attempt, what each failed attempt says, and what the deploy says when it gives up,
 in each output mode. Storage is a local server; the API client is a mock."""
 
+import email.utils
 import errno
 import os
 import re
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+import pytest_asyncio
+from aiohttp import web
 
 from pipecatcloud._utils import build_utils
 from pipecatcloud._utils.build_utils import (
@@ -19,7 +24,12 @@ from pipecatcloud._utils.build_utils import (
 )
 from pipecatcloud._utils.console_utils import OutputMode, console
 from pipecatcloud._utils.deploy_utils import BuildConfig
-from pipecatcloud.cli.commands.deploy import _cloud_build_flow, _upload_failed_message
+from pipecatcloud.api import _API
+from pipecatcloud.cli.commands.deploy import (
+    _cloud_build_flow,
+    _upload_build_context,
+    _upload_failed_message,
+)
 
 FAST = UploadLimits(
     stall_timeout=0.8,
@@ -44,7 +54,7 @@ def upload_url(base: str, n: int) -> tuple:
 def fake_api(*url_answers: tuple) -> MagicMock:
     """The CLI's API client. Each upload URL request gets the next of
     `url_answers`, as (data, error, status), with status None for no answer, and
-    optionally the failure's Retry-After in seconds."""
+    optionally the failure's Retry-After header."""
     api = MagicMock()
     api.bubble_error.return_value = api
     api.build_list = AsyncMock(return_value=({"builds": []}, None))
@@ -54,7 +64,7 @@ def fake_api(*url_answers: tuple) -> MagicMock:
     async def build_upload_url(org, region):
         data, error, status, *retry_after = next(answers)
         api.error_status = status
-        api.error_retry_after_seconds.return_value = retry_after[0] if retry_after else None
+        api.error_retry_after = str(retry_after[0]) if retry_after else None
         api.no_response.return_value = error is not None and status is None
         return data, error
 
@@ -227,6 +237,120 @@ async def test_url_requests_failing_every_time_end_with_the_apis_error(tmp_path,
     api.print_error.assert_called_once()
     assert "Last error: upload URL request got no answer." in out
     assert api.build_upload_url.await_count == 3
+
+
+@pytest_asyncio.fixture
+async def api_host():
+    """Starts a local stand-in for the API's upload URL route that gives each
+    request the next of its answers (the last one repeated), and returns the
+    real API client pointed at it, with the paths it was asked for."""
+    runners = []
+
+    async def start(*answers: Callable[[], web.Response]) -> tuple[_API, list[str]]:
+        requests: list[str] = []
+
+        async def handle(request: web.Request) -> web.Response:
+            requests.append(request.path)
+            return answers[min(len(requests), len(answers)) - 1]()
+
+        app = web.Application()
+        app.router.add_post("/orgs/{org}/builds/upload-url", handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        runners.append(runner)
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        api = _API(token="test-token", is_cli=True)
+        api.construct_api_url = lambda path: f"{base}/orgs/{{org}}/builds"  # type: ignore[method-assign]
+        return api, requests
+
+    yield start
+    for runner in runners:
+        await runner.cleanup()
+
+
+async def upload_through(api: _API) -> UploadResult:
+    with (
+        patch("pipecatcloud.cli.commands.deploy.API", api),
+        patch.object(build_utils, "DEFAULT_UPLOAD_LIMITS", FAST),
+        patch.object(build_utils, "UPLOAD_BACKOFF_BASE", 0.0),
+    ):
+        return await _upload_build_context(b"context", "acme", "eu-central")
+
+
+def http_date(seconds_from_now: float) -> str:
+    return email.utils.format_datetime(
+        datetime.now(UTC) + timedelta(seconds=seconds_from_now), usegmt=True
+    )
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 429])
+@pytest.mark.asyncio
+async def test_a_url_request_failing_with_an_empty_body_is_retried(
+    storage, api_host, capsys, status
+):
+    url, _ = await storage.answering(storage.Answer())
+    data, _, _ = upload_url(url, 2)
+    api, requests = await api_host(
+        lambda: web.json_response({}, status=status), lambda: web.json_response(data)
+    )
+
+    upload = await upload_through(api)
+
+    assert (upload.upload_id, upload.attempts) == ("upload-2", 2)
+    assert f"upload URL request failed (HTTP {status}). Retrying." in capsys.readouterr().out
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_url_request_refused_with_an_empty_body_ends_the_upload(api_host, capsys):
+    api, requests = await api_host(lambda: web.json_response({}, status=403))
+
+    upload = await upload_through(api)
+
+    assert (upload.upload_id, upload.failure, upload.attempts) == (None, None, 1)
+    assert "Failed to get upload URL" in capsys.readouterr().out
+    assert len(requests) == 1
+
+
+BUSY = {"error": "Too many requests", "code": "429"}
+
+
+@pytest.mark.parametrize(
+    "header,retried",
+    [
+        (lambda: "0", True),
+        (lambda: http_date(-60), True),
+        (lambda: "30", False),
+        (lambda: http_date(30), False),
+        # Unreadable: it could be asking for any wait.
+        (lambda: "soon", False),
+        (lambda: "1.5", False),
+    ],
+    ids=["seconds-0", "date-past", "seconds-30", "date-30s", "word", "fraction"],
+)
+@pytest.mark.asyncio
+async def test_a_url_request_asked_to_wait_retries_only_within_the_cap(
+    storage, api_host, capsys, header, retried
+):
+    url, _ = await storage.answering(storage.Answer())
+    data, _, _ = upload_url(url, 2)
+    api, requests = await api_host(
+        lambda: web.json_response(BUSY, status=429, headers={"Retry-After": header()}),
+        lambda: web.json_response(data),
+    )
+
+    upload = await upload_through(api)
+
+    out = capsys.readouterr().out
+    if retried:
+        assert (upload.upload_id, len(requests)) == ("upload-2", 2)
+        assert "upload URL request failed (HTTP 429). Retrying." in out
+    else:
+        assert (upload.upload_id, upload.failure, len(requests)) == (None, None, 1)
+        # The API's own error, then what it stopped.
+        assert "Too many requests" in out
+        assert "Failed to get upload URL" in out
 
 
 @pytest.mark.asyncio

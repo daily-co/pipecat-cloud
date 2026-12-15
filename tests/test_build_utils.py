@@ -10,8 +10,10 @@ normalization behavior so those forms keep working.
 """
 
 import asyncio
+import email.utils
 import errno
 import io
+import math
 import os
 import shutil
 import socket
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -47,6 +50,7 @@ from pipecatcloud._utils.build_utils import (
     describe_upload_failure,
     get_exclusions,
     load_dockerignore,
+    retry_after_seconds,
     upload_build_context,
     upload_to_s3,
 )
@@ -607,6 +611,22 @@ class TestUploadRetries:
         assert calls == [(1, 3)]
         assert len(received) == 1
 
+    @pytest.mark.parametrize("stall", [False, True], ids=["cut-short", "stalled"])
+    @pytest.mark.asyncio
+    async def test_a_refusal_whose_document_never_arrives_keeps_its_status(
+        self, storage, no_backoff, stall
+    ):
+        url = await storage.refusing_unreadably(stall=stall)
+        get_target, calls = targets(url)
+
+        result = await upload_build_context(os.urandom(64 * 1024), get_target, limits=FAST)
+
+        assert result.failure is not None
+        failure = result.failure
+        assert (failure.status, failure.code, failure.retryable) == (403, None, False)
+        assert describe_upload_failure(failure) == "HTTP 403"
+        assert calls == [(1, 3)]
+
     @pytest.mark.asyncio
     async def test_an_error_code_of_any_length_is_not_taken_whole(self, storage, no_backoff):
         url, _ = await storage.answering(storage.Answer(403, "A" * 65))
@@ -970,6 +990,33 @@ class TestDescribeUploadFailure:
     )
     def test_a_failure_is_said_without_its_text(self, failure, text):
         assert describe_upload_failure(failure) == text
+
+
+class TestRetryAfterSeconds:
+    @pytest.mark.parametrize(
+        "header,seconds",
+        [
+            (None, None),
+            ("0", 0.0),
+            (" 30 ", 30.0),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 0.0),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", 0.0),
+            ("Sun Nov  6 08:49:37 1994", 0.0),
+            ("soon", math.inf),
+            ("1.5", math.inf),
+            ("-1", math.inf),
+            ("", math.inf),
+        ],
+    )
+    def test_seconds_or_a_date_are_read_and_anything_else_is_unbounded(self, header, seconds):
+        assert retry_after_seconds(header) == seconds
+
+    def test_a_date_is_the_wait_until_it(self):
+        when = datetime.now(UTC) + timedelta(seconds=30)
+
+        wait = retry_after_seconds(email.utils.format_datetime(when, usegmt=True))
+
+        assert wait is not None and 28 < wait <= 30
 
 
 if __name__ == "__main__":

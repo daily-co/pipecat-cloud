@@ -147,9 +147,12 @@ class FakeStorage:
     async def _raw(self, handle, limit: int = 64 * 1024, tls: ssl.SSLContext | None = None) -> str:
         release = asyncio.Event()
         writers = []
+        handlers = []
 
         async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             writers.append(writer)
+            if (task := asyncio.current_task()) is not None:
+                handlers.append(task)
             try:
                 await handle(reader, writer, release)
             finally:
@@ -160,9 +163,11 @@ class FakeStorage:
         async def close():
             release.set()
             server.close()
+            # Dropped at once, unsent data and all, so no handler is left waiting on
+            # its connection; then waited for, so none runs on past the test.
             for writer in writers:
-                writer.close()
-            await asyncio.sleep(0)
+                writer.transport.abort()
+            await asyncio.gather(*handlers, return_exceptions=True)
 
         self._closers.append(close)
         scheme = "https" if tls else "http"
@@ -208,6 +213,22 @@ class FakeStorage:
                 b"Content-Length: %d\r\n\r\n%s" % (len(document), document)
             )
             await writer.drain()
+
+        return await self._raw(handle)
+
+    async def refusing_unreadably(self, stall: bool = False) -> str:
+        """A server that reads the whole upload and answers 403 with an error
+        document that never arrives in full: the connection closes part way
+        through it, or (with `stall`) the rest of it never comes."""
+
+        async def handle(reader, writer, release):
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
+            await reader.readexactly(int(length[1]) if length else 0)
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1000\r\n\r\n<Error><Code>Acc")
+            await writer.drain()
+            if stall:
+                await release.wait()
 
         return await self._raw(handle)
 

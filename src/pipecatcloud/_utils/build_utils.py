@@ -12,10 +12,12 @@ and polling build status.
 """
 
 import asyncio
+import email.utils
 import fnmatch
 import gzip
 import hashlib
 import io
+import math
 import os
 import random
 import re
@@ -26,6 +28,7 @@ import tarfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import aiohttp
@@ -363,7 +366,8 @@ def create_deterministic_tarball(
 # it is sent whole.
 #
 # A transfer that has stopped is told from a slow one by progress, not by its
-# length, so a large upload on a slow link is never cut off. An attempt fails when
+# length, so a large upload on a slow link has no time limit (but see the known
+# limit below). An attempt fails when
 # `stall_timeout` passes without progress: a minute, the socket timeout the AWS
 # SDKs use (botocore's default `read_timeout`). Progress is seen as the body is
 # handed to the operating system, in steps of up to about 256 KiB (see
@@ -648,15 +652,25 @@ class _Refused(Exception):
         self.code = code
 
 
+@dataclass
+class _Answer:
+    """The status of storage's answer, once it has arrived."""
+
+    status: int | None = None
+
+
 async def _post(
     session: aiohttp.ClientSession,
     url: str,
     body: aiohttp.Payload,
     tracker: aiohttp.UploadTracker,
+    answer: _Answer,
 ) -> int:
     async with session.post(url, data=body, upload_tracker=tracker) as response:
         if response.status in _UPLOAD_OK:
             return response.status
+        # Kept before the error document is read, which can be cut short or stall.
+        answer.status = response.status
         # S3's error document can echo the signed policy and the credential it
         # was given, so only its code is kept, and only one of a code's length.
         code = re.search(rb"<Code>(\w{1,64})</Code>", await response.read())
@@ -770,10 +784,11 @@ async def upload_to_s3(
     # No total limit and no `sock_read`: `_watch_progress` decides how long is too long.
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=limits.connect_timeout)
     tracker = aiohttp.UploadTracker()
+    answer = _Answer()
     try:
         # A session per attempt, so a retry never reuses a connection that stalled.
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            request = asyncio.ensure_future(_post(session, upload_url, body, tracker))
+            request = asyncio.ensure_future(_post(session, upload_url, body, tracker, answer))
             try:
                 await _watch_progress(request, tracker, file, body.size, limits, on_progress)
             finally:
@@ -782,10 +797,15 @@ async def upload_to_s3(
                     await asyncio.gather(request, return_exceptions=True)
             status = request.result()
     except Exception as e:
+        error: Exception = e
+        if answer.status is not None and not isinstance(e, _Refused):
+            # Storage refused, and its error document then failed to arrive: the
+            # status alone decides, as for a document with no code.
+            error = _Refused(answer.status, None)
         # The tracker's count is only as fresh as its last poll, and a refusal can
         # come before the first one.
         sent = max(tracker.bytes_written, file.handed_over)
-        return _upload_failure(e, started, file, sent, body.size)
+        return _upload_failure(error, started, file, sent, body.size)
 
     logger.debug(f"Upload successful: {status}")
     return None
@@ -812,6 +832,25 @@ def _upload_failure(
     else:
         phase = "waiting"
     return UploadFailure(retryable, elapsed, error=error, phase=phase, sent=sent, size=size)
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """How long a `Retry-After` header asks to wait, in seconds, as a number of
+    seconds or as an HTTP-date. None when there is no header, and infinity when
+    there is one that can't be read: it could be asking for any wait."""
+    if value is None:
+        return None
+    text = value.strip()
+    if text.isascii() and text.isdigit():
+        return float(text)
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return math.inf
+    if when.tzinfo is None:
+        # An HTTP-date is always in GMT, and its oldest form doesn't say so.
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 def _backoff_delay(retry: int) -> float:

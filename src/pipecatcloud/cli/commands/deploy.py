@@ -8,6 +8,7 @@ import asyncio
 import time
 from pathlib import Path
 
+import aiohttp
 import typer
 from loguru import logger
 from rich.console import Group
@@ -30,6 +31,7 @@ from pipecatcloud._utils.build_utils import (
     format_size,
     get_exclusions,
     poll_build_status,
+    retry_after_seconds,
     upload_build_context,
 )
 from pipecatcloud._utils.console_utils import console
@@ -112,9 +114,17 @@ async def _upload_build_context(tarball: bytes, org: str, region: str | None) ->
             status.update("[dim]Requesting upload URL...[/dim]")
             started = time.monotonic()
             # The failure is reported here, as an attempt or as the API's refusal.
-            upload_data, error = await API.bubble_error().build_upload_url(org=org, region=region)
+            try:
+                upload_data, error = await API.bubble_error().build_upload_url(
+                    org=org, region=region
+                )
+            except aiohttp.ClientResponseError as e:
+                # A refusal with an empty body (`{}`) leaves no error to hand back,
+                # so it is raised instead. Its status decides, as for any other.
+                upload_data, error = None, {"code": str(e.status)}
             failed = API.error_status
-            retry_after = API.error_retry_after_seconds() if failed == 429 else None
+            # A header that can't be read is taken as a wait longer than the cap.
+            retry_after = retry_after_seconds(API.error_retry_after) if failed == 429 else None
             if error and (
                 API.no_response()
                 or (failed or 0) >= 500
