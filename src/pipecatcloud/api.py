@@ -450,6 +450,40 @@ class _API:
     def organizations(self):
         return self.create_api_method(self._organizations)
 
+    # Onboarding: an account's first organization, created or joined
+
+    async def _onboarding(self, name: str | None = None, verbose_name: str | None = None) -> dict:
+        """Set up the account's first organization. Without `name` the API draws
+        one. An account with a pending invitation joins the invited
+        organization instead, and the API ignores both fields."""
+        url = self.construct_api_url("onboarding_path")
+        body: dict = {}
+        if name:
+            body["name"] = name
+        if verbose_name:
+            body["verboseName"] = verbose_name
+        return await self._base_request("POST", url, json=body) or {}
+
+    @property
+    def onboarding(self):
+        return self.create_api_method(self._onboarding)
+
+    async def _organization_redeem_trial_code(self, org: str, code: str) -> dict:
+        url = self.construct_api_url("redeem_trial_code_path").format(org=org)
+        return await self._base_request("POST", url, json={"code": code}) or {}
+
+    @property
+    def organization_redeem_trial_code(self):
+        return self.create_api_method(self._organization_redeem_trial_code)
+
+    async def _organization_billing_status(self, org: str) -> dict | None:
+        url = self.construct_api_url("billing_status_path").format(org=org)
+        return await self._base_request("GET", url)
+
+    @property
+    def organization_billing_status(self):
+        return self.create_api_method(self._organization_billing_status)
+
     # Daily API Key
 
     async def _organizations_daily_key(self, org) -> dict:

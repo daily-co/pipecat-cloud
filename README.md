@@ -39,9 +39,11 @@ To use Pipecat Cloud programmatically (without the CLI), install the package dir
 
 ## Usage
 
-1. Create an account at [Pipecat Cloud](https://pipecat.daily.co)
+1. Sign up, or sign in to an existing account: `pipecat cloud auth signup` (the same command as `pipecat cloud auth login`). The browser page it opens offers both.
 
-2. Login to your account `pipecat cloud auth login`
+2. Set up a new account's organization. At a terminal, `auth signup` asks for its ID and name right after you sign in. Elsewhere, run `pipecat cloud auth onboard --org-name <org-id>` after signing in (leave out `--org-name` to generate an ID); add `--trial-code <code>` to redeem a trial code in the same step. An account invited to an organization joins it instead.
+
+3. Before starting sessions, add a card or redeem a trial code on the organization's billing page. Setting up the organization tells you whether it needs one and links to that page.
 
 3. Generate secrets `pipecat cloud secrets set`
 
