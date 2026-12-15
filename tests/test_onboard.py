@@ -13,6 +13,7 @@ Only the browser sign-in itself (`_sign_in`) is replaced.
 """
 
 import asyncio
+import contextlib
 import json as jsonlib
 import os
 import socket
@@ -765,6 +766,7 @@ class TestOnboardJson:
             "outcome": "created",
             "organization": {"name": "my-workspace", "verbose_name": "My Workspace"},
             "joined_organizations": [],
+            "other_organizations": [],
             "trial_code": {"applied": True, "reason": None, "message": None},
             "billing": {
                 "payment_method_on_file": False,
@@ -1094,11 +1096,22 @@ class TestClearActiveOrg:
 # ---- Retries, lost answers and other failures ----
 
 
-def closed_port() -> int:
-    """A loopback port with nothing listening: a connection to it is refused."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+@contextlib.contextmanager
+def refused_port():
+    """A loopback port that refuses connections, held until the block ends so
+    nothing else can take it and start listening.
+
+    The socket holding it is bound and never listens. It is connected out to a
+    throwaway listener, which keeps the port in use: a socket that is only bound
+    is refused at once on Linux, but on macOS the connection attempt hangs until
+    it times out (about 8 seconds). A connected one is refused at once on both.
+    """
+    with socket.socket() as listener, socket.socket() as holder:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        holder.bind(("127.0.0.1", 0))
+        holder.connect(listener.getsockname())
+        yield holder.getsockname()[1]
 
 
 class TestOnboardListsBeforeEveryRequest:
@@ -1195,13 +1208,15 @@ class TestOnboardLostAnswer:
     def test_a_request_that_never_went_out_did_not_create_one(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list())
         original = _API.construct_api_url
-        refused = f"http://127.0.0.1:{closed_port()}/v1/onboarding"
 
-        def construct_api_url(path: str) -> str:
-            return refused if path == "onboarding_path" else original(path)
+        with refused_port() as port:
+            refused = f"http://127.0.0.1:{port}/v1/onboarding"
 
-        with patch.object(_API, "construct_api_url", staticmethod(construct_api_url)):
-            result = invoke("onboard", "--org-name", "my-workspace")
+            def construct_api_url(path: str) -> str:
+                return refused if path == "onboarding_path" else original(path)
+
+            with patch.object(_API, "construct_api_url", staticmethod(construct_api_url)):
+                result = invoke("onboard", "--org-name", "my-workspace")
 
         assert result.exit_code == 1
         assert "Could not reach the Pipecat Cloud API" in result.output
@@ -1329,3 +1344,193 @@ class TestRequiresLoginResolvesTheOrganization:
 
         assert api_server.sent("GET", ORGS)[0]["auth"] == "Bearer fresh-token", result.output
         assert api_server.sent("GET", "/v1/organizations/acme/secrets")
+
+
+class TestAnExplicitTokenIsNeverRefreshed:
+    """A token given as PIPECAT_TOKEN is used as given. The credentials file's
+    expiry and refresh token belong to the sign-in stored there, which can be
+    another account's: refreshing would run the command as that account."""
+
+    def _file_session_expired(self, config_file, monkeypatch):
+        write_config(
+            config_file,
+            'token = "file-token"\nrefresh_token = "file-refresh"\ntoken_expires_at = 1.0\n',
+            monkeypatch,
+        )
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        monkeypatch.setattr(API, "token", "env-token")
+        refreshed = {"access_token": "file-account-token", "expires_in": 3600}
+        return patch(
+            "pipecatcloud.cli.commands.auth.refresh_access_token",
+            new=AsyncMock(return_value=refreshed),
+        )
+
+    def test_the_default_organization_is_looked_up_with_the_explicit_token(
+        self, api_server, config_file, monkeypatch
+    ):
+        api_server.route("GET", ORGS, org_list())
+
+        with self._file_session_expired(config_file, monkeypatch) as refresh:
+            result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
+
+        assert result.exit_code == 1
+        assert "no organization yet" in result.output
+        refresh.assert_not_awaited()
+        assert {r["auth"] for r in api_server.requests} == {"Bearer env-token"}
+        assert stored(config_file)["token"] == "file-token"
+
+    def test_onboard_runs_with_the_explicit_token(self, api_server, config_file, monkeypatch):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        with self._file_session_expired(config_file, monkeypatch) as refresh:
+            result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 0, result.output
+        refresh.assert_not_awaited()
+        assert {r["auth"] for r in api_server.requests} == {"Bearer env-token"}
+
+    def test_the_stored_sign_in_is_still_refreshed(self, api_server, config_file, monkeypatch):
+        write_config(
+            config_file,
+            'token = "test-token"\nrefresh_token = "r1"\ntoken_expires_at = 1.0\n',
+            monkeypatch,
+        )
+        api_server.route("GET", ORGS, org_list())
+        refreshed = {"access_token": "fresh-token", "refresh_token": "r2", "expires_in": 3600}
+
+        with patch(
+            "pipecatcloud.cli.commands.auth.refresh_access_token",
+            new=AsyncMock(return_value=refreshed),
+        ) as refresh:
+            runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
+
+        refresh.assert_awaited_once()
+        assert api_server.sent("GET", ORGS)[0]["auth"] == "Bearer fresh-token"
+
+
+class TestAnUnreadableOrganizationListIsNotAnEmptyOne:
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {},
+            {"organizations": None},
+            {"organizations": "acme"},
+            {"organizations": [{"verboseName": "Acme"}]},
+            {"organizations": [{"name": "acme", "verboseName": "Acme"}, {"name": ""}]},
+        ],
+    )
+    def test_login_keeps_the_active_organization(
+        self, api_server, config_file, monkeypatch, answer
+    ):
+        write_config(config_file, 'token = "old-token"\norg = "beta"\n', monkeypatch)
+        api_server.route("GET", ORGS, (200, answer))
+
+        with sign_in():
+            result = invoke("login")
+
+        assert result.exit_code == 1
+        assert "could not read your account's organizations" in result.output
+        assert stored(config_file)["org"] == "beta"
+        assert api_server.sent("POST", ONBOARDING) == []
+
+    @pytest.mark.parametrize(
+        "answer", [{}, {"organizations": "acme"}, {"organizations": [{"verboseName": "Acme"}]}]
+    )
+    def test_onboard_does_not_create(self, api_server, config_file, answer):
+        api_server.route("GET", ORGS, (200, answer))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 1
+        assert jsonlib.loads(result.stdout)["error"]["reason"] == "organizations_unavailable"
+        assert api_server.sent("POST", ONBOARDING) == []
+
+    def test_a_command_does_not_pick_an_organization(self, api_server, config_file):
+        api_server.route("GET", ORGS, (200, {}))
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
+
+        assert result.exit_code == 1
+        assert "Could not determine your organization" in result.output
+
+    def test_an_explicit_empty_list_is_an_account_with_none(self, api_server, config_file):
+        api_server.route("GET", ORGS, (200, {"organizations": []}))
+
+        with sign_in():
+            result = invoke("login", output="json")
+
+        assert result.exit_code == 0, result.output
+        assert jsonlib.loads(result.stdout)["organization"] is None
+
+
+class TestAnUnrecognizedOnboardingAnswer:
+    """An answer that says neither "created" nor "joined" is reported by what the
+    account has afterwards, without saying how it got it."""
+
+    @pytest.mark.parametrize("answer", [{}, "ok"])
+    def test_reports_the_organization_found_and_redeems_no_trial_code(
+        self, api_server, config_file, answer
+    ):
+        api_server.route("GET", ORGS, org_list(), org_list(("my-workspace", "Mine")))
+        api_server.route("POST", ONBOARDING, (200, answer))
+        api_server.route("GET", billing_path("my-workspace"), (200, NOT_READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", "--trial-code", "T1")
+
+        assert result.exit_code == 0, result.output
+        assert "Your account now belongs to Mine (my-workspace)" in result.output
+        assert "could not be read" in result.output
+        assert "Joined" not in result.output
+        assert "Created" not in result.output
+        assert "Trial code not applied" in result.output
+        assert "https://pipecat.daily.co/my-workspace/settings/billing" in result.output
+        assert api_server.sent("POST", redeem_path("my-workspace")) == []
+        assert stored(config_file)["org"] == "my-workspace"
+
+    def test_json(self, api_server, config_file):
+        api_server.route(
+            "GET", ORGS, org_list(), org_list(("acme", "Acme"), ("my-workspace", "Mine"))
+        )
+        api_server.route("POST", ONBOARDING, (200, {}))
+
+        result = invoke(
+            "onboard", "--org-name", "my-workspace", "--trial-code", "T1", output="json"
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert payload["outcome"] == "unknown"
+        assert payload["organization"] == {"name": "my-workspace", "verbose_name": "Mine"}
+        assert payload["joined_organizations"] == []
+        assert payload["other_organizations"] == [{"name": "acme", "verbose_name": "Acme"}]
+        assert payload["trial_code"] == {
+            "applied": False,
+            "reason": "outcome_unknown",
+            "message": None,
+        }
+        assert payload["billing_url"] == "https://pipecat.daily.co/my-workspace/settings/billing"
+
+    def test_a_failed_lookup_is_reported_as_such(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        api_server.route("POST", ONBOARDING, (200, {}))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 1
+        assert "your organizations could not be listed: Internal error" in result.output
+        assert "invitation" not in result.output
+        assert "org" not in stored(config_file)
+
+    def test_no_organization_found_says_to_run_it_again(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, {}))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "outcome_unknown"
+        assert "auth onboard again" in error["error"]
+        assert "invitation" not in error["error"]

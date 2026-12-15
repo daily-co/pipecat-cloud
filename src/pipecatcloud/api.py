@@ -128,15 +128,22 @@ class _API:
     def _is_token_expired(self) -> bool:
         """Check if the current OAuth token is near expiry.
 
-        Returns False for PATs (they don't expire via OAuth) and for
-        non-OAuth tokens (no token_expires_at stored).
+        Returns False for PATs (they don't expire via OAuth), for non-OAuth
+        tokens (no token_expires_at stored), and for a token that is not the
+        sign-in stored in the credentials file: one given as PIPECAT_TOKEN, say.
+        The file's expiry and refresh token belong to its own sign-in, which can
+        be another account's, so refreshing would carry on as that account. A
+        token supplied explicitly is used as given for the whole command.
         """
         if self._is_pat():
             return False
 
         from pipecatcloud.cli.config import config as cli_config
 
-        expires_at = cli_config.get("token_expires_at")
+        if not self.token or self.token != cli_config.get("token", use_env=False):
+            return False
+
+        expires_at = cli_config.get("token_expires_at", use_env=False)
         if expires_at is None:
             return False
         # Refresh 60 seconds before actual expiry to avoid race conditions
@@ -158,7 +165,7 @@ class _API:
         from pipecatcloud.cli.config import config as cli_config
         from pipecatcloud.cli.config import reload_user_config, update_user_config
 
-        refresh_token = cli_config.get("refresh_token")
+        refresh_token = cli_config.get("refresh_token", use_env=False)
         if not refresh_token:
             return None
 
@@ -462,6 +469,15 @@ class _API:
     @property
     def organizations(self):
         return self.create_api_method(self._organizations)
+
+    async def _account_organizations(self) -> dict | None:
+        """The organization list's answer as sent, for a caller that has to
+        tell an explicit empty list from an answer without one."""
+        return await self._base_request("GET", self.construct_api_url("organization_path"))
+
+    @property
+    def account_organizations(self):
+        return self.create_api_method(self._account_organizations)
 
     # Onboarding: an account's first organization, created or joined
 
