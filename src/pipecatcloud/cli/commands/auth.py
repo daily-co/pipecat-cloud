@@ -35,7 +35,7 @@ from pipecatcloud._utils.onboarding_utils import (
     billing_link,
     fetch_billing_status,
     list_account_organizations,
-    onboarding_created_organization,
+    onboarding_answer_outcome,
     redeem_trial_code,
     validate_org_name,
     validate_trial_code,
@@ -794,7 +794,11 @@ async def _onboard_account(
 
     data, org_name = await _create_or_join(org_name, display_name, trial_code, prompt)
 
-    created = onboarding_created_organization(data)
+    outcome = onboarding_answer_outcome(data)
+    if outcome is None:
+        return await _onboarding_outcome_unknown(org_name, trial_code)
+
+    created = outcome == "created"
     named = OrganizationRef.from_api(data.get("organization"))
     joined: list[OrganizationRef] = []
     if created:
@@ -836,18 +840,61 @@ async def _onboard_account(
         # Never on an organization someone else set up.
         trial = TrialCodeResult(False, "joined_existing_organization")
 
-    with console.status("[dim]Checking billing...[/dim]", spinner="dots"):
-        billing = await fetch_billing_status(API, organization.name)
-
     return OnboardOutcome(
-        outcome="created" if created else "joined",
+        outcome=outcome,
         organization=organization,
         joined_organizations=joined,
         trial_code=trial,
-        billing=billing,
-        billing_url=billing_link(organization.name, billing, config.get("dashboard_host")),
         unused_org_name=org_name if not created else None,
         unused_display_name=display_name if not created else None,
+        **await _billing_for(organization),
+    )
+
+
+async def _billing_for(organization: OrganizationRef) -> dict:
+    with console.status("[dim]Checking billing...[/dim]", spinner="dots"):
+        billing = await fetch_billing_status(API, organization.name)
+    return {
+        "billing": billing,
+        "billing_url": billing_link(organization.name, billing, config.get("dashboard_host")),
+    }
+
+
+async def _onboarding_outcome_unknown(
+    org_name: str | None, trial_code: str | None
+) -> OnboardOutcome:
+    """The API answered, but not in a shape that says whether it created an
+    organization or joined the account to one (a body that could not be read,
+    say). Report what the account has now, without saying how it got it, and
+    redeem no trial code: the organization may not be one this run created."""
+    unknown = (
+        "The request to set up your organization was answered, but the answer could not be read"
+    )
+    retry = (
+        f"Run [bold]{ONBOARD_COMMAND}[/bold] again: it checks first, and makes the "
+        "organization your active one if it was created."
+    )
+    try:
+        with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
+            organizations = await list_account_organizations(API)
+    except AccountLookupError as e:
+        message = e.error.get("error") if isinstance(e.error, dict) else None
+        detail = f": {escape(str(message).rstrip('.'))}." if message else "."
+        _fail(
+            f"{unknown}, and your organizations could not be listed{detail}\n{retry}",
+            "outcome_unknown",
+        )
+    if not organizations:
+        _fail(f"{unknown}, and your account has no organization yet.\n{retry}", "outcome_unknown")
+
+    organization = next((o for o in organizations if o.name == org_name), organizations[0])
+    update_user_config(active_org=organization.name)
+    return OnboardOutcome(
+        outcome="unknown",
+        organization=organization,
+        other_organizations=[o for o in organizations if o.name != organization.name],
+        trial_code=TrialCodeResult(False, "outcome_unknown") if trial_code else None,
+        **await _billing_for(organization),
     )
 
 
@@ -858,6 +905,10 @@ _TRIAL_CODE_LINES = {
     "joined_existing_organization": (
         "you joined an existing organization, and a trial code only applies to an "
         "organization you create."
+    ),
+    "outcome_unknown": (
+        "it isn't known whether this run created the organization, so the code was not "
+        "redeemed. Redeem it on the billing page below."
     ),
 }
 
@@ -900,6 +951,17 @@ def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
     lines = []
     if outcome.outcome == "created":
         lines.append(f"Created organization {_org_label(org)}. It is now your active organization.")
+    elif outcome.outcome == "unknown":
+        lines.append(
+            f"Your account now belongs to {_org_label(org)}. It is now your active organization."
+        )
+        if outcome.other_organizations:
+            others = ", ".join(_org_label(o) for o in outcome.other_organizations)
+            lines.append(f"It also belongs to: {others}.")
+        lines.append(
+            "The answer to the setup request could not be read, so whether it created this "
+            "organization or joined one you were invited to is not known."
+        )
     else:
         lines.append(
             f"Joined organization {_org_label(org)} through a pending invitation. "

@@ -50,6 +50,7 @@ TrialCodeReason = Literal[
     "invalid",  # the API did not accept the code
     "joined_existing_organization",  # no organization was created to apply it to
     "has_organization",  # onboarding refused: the account already has one
+    "outcome_unknown",  # not known whether this run created the organization
     "error",  # the request failed; the code may be fine
 ]
 
@@ -91,6 +92,9 @@ class OrganizationRef:
         return {"name": self.name, "verbose_name": self.verbose_name}
 
 
+UNREADABLE_ORGANIZATION_LIST = "The API's list of your organizations could not be read"
+
+
 class AccountLookupError(Exception):
     """The account's organizations could not be read.
 
@@ -114,10 +118,20 @@ async def list_account_organizations(api: "_API") -> list[OrganizationRef]:
     reached the API. Such an account belongs to no organization, and onboarding
     creates its record. The user endpoint tells it from a refused token, since
     it answers for any valid one. Raises AccountLookupError otherwise.
+
+    Only an explicit list counts as an answer, `{"organizations": []}` included.
+    A body without one, or an entry without an ID, is a lookup that failed:
+    read as "no organization", it would clear the active one or let onboarding
+    create a second.
     """
-    orgs, error = await api.bubble_error().organizations()
+    body, error = await api.bubble_error().account_organizations()
     if not error:
-        return [ref for ref in (OrganizationRef.from_api(o) for o in orgs or []) if ref]
+        orgs = body.get("organizations") if isinstance(body, dict) else None
+        refs = [OrganizationRef.from_api(o) for o in orgs] if isinstance(orgs, list) else None
+        if refs is None or any(ref is None for ref in refs):
+            logger.debug("Organization list answer was not in the expected shape")
+            raise AccountLookupError({"error": UNREADABLE_ORGANIZATION_LIST}, 200)
+        return [ref for ref in refs if ref]
 
     status = api.error_status
     if status != 401:
@@ -242,23 +256,35 @@ async def redeem_trial_code(api: "_API", org: str, code: str) -> TrialCodeResult
     return TrialCodeResult(False, "error", message)
 
 
-def onboarding_created_organization(data: Any) -> bool:
-    """Whether an onboarding answer is for a new organization. The API joins an
-    invited account to the organizations it was invited to instead, and that
-    answer carries only the user and one of those organizations: no Daily
-    domain, Stripe customer or trial-code flag."""
-    return isinstance(data, dict) and any(
-        key in data for key in ("dailyDomain", "stripeCustomerId", "trialCodeApplied")
-    )
+def onboarding_answer_outcome(data: Any) -> Literal["created", "joined"] | None:
+    """What an onboarding answer says happened, or None when it doesn't say.
+
+    A new organization's answer carries its Daily domain, Stripe customer and
+    trial-code flag. An invited account is joined to the organizations it was
+    invited to instead, and that answer is the user and one of those
+    organizations (null when none of them exists any more). Anything else, such
+    as an answer whose body could not be read, says neither.
+    """
+    if not isinstance(data, dict):
+        return None
+    if any(key in data for key in ("dailyDomain", "stripeCustomerId", "trialCodeApplied")):
+        return "created"
+    if "user" in data and "organization" in data:
+        return "joined"
+    return None
 
 
 @dataclass
 class OnboardOutcome:
     """What `auth onboard` did, for the console and for `--output json`."""
 
-    outcome: Literal["created", "joined"]
+    # "unknown" when the answer did not say whether an organization was
+    # created or joined; `organization` is then what the account has since.
+    outcome: Literal["created", "joined", "unknown"]
     organization: OrganizationRef
     joined_organizations: list[OrganizationRef] = field(default_factory=list)
+    # For "unknown": the account's other organizations, for the console.
+    other_organizations: list[OrganizationRef] = field(default_factory=list)
     trial_code: TrialCodeResult | None = None
     billing: BillingStatus | None = None
     billing_url: str = ""
@@ -272,6 +298,7 @@ class OnboardOutcome:
             "outcome": self.outcome,
             "organization": self.organization.to_json(),
             "joined_organizations": [o.to_json() for o in self.joined_organizations],
+            "other_organizations": [o.to_json() for o in self.other_organizations],
             "trial_code": self.trial_code.to_json() if self.trial_code else None,
             "billing": self.billing.to_json() if self.billing else None,
             "billing_url": self.billing_url,
