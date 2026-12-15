@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import time
 from pathlib import Path
 
 import typer
@@ -18,12 +19,18 @@ from pipecatcloud._utils.async_utils import synchronizer
 from pipecatcloud._utils.auth_utils import requires_login
 from pipecatcloud._utils.base_image import warn_latest_base_image
 from pipecatcloud._utils.build_utils import (
+    UPLOAD_BACKOFF_CAP,
     BuildStatus,
+    UploadFailure,
+    UploadResult,
+    UploadTarget,
+    UploadTimedOut,
     create_deterministic_tarball,
+    describe_upload_failure,
     format_size,
     get_exclusions,
     poll_build_status,
-    upload_to_s3,
+    upload_build_context,
 )
 from pipecatcloud._utils.console_utils import console
 from pipecatcloud._utils.deploy_utils import (
@@ -90,6 +97,93 @@ def _poll_failure_is_transient(error: dict | None, no_response: bool = False) ->
 
 
 # ----- Cloud Build Flow
+
+
+async def _upload_build_context(tarball: bytes, org: str, region: str | None) -> UploadResult:
+    """Upload the build context, with a fresh upload URL for every attempt, and
+    say what each attempt is doing and why one failed."""
+    size = format_size(len(tarball))
+    label = f"Uploading build context ({size})"
+
+    with console.status("[dim]Requesting upload URL...[/dim]", spinner="dots") as status:
+
+        async def get_target(attempt: int, attempts: int) -> UploadTarget | UploadFailure | None:
+            nonlocal label
+            status.update("[dim]Requesting upload URL...[/dim]")
+            started = time.monotonic()
+            # The failure is reported here, as an attempt or as the API's refusal.
+            upload_data, error = await API.bubble_error().build_upload_url(org=org, region=region)
+            failed = API.error_status
+            retry_after = API.error_retry_after_seconds() if failed == 429 else None
+            if error and (
+                API.no_response()
+                or (failed or 0) >= 500
+                # Asked to slow down, for no longer than the upload waits between attempts.
+                or (failed == 429 and (retry_after is None or retry_after <= UPLOAD_BACKOFF_CAP))
+            ):
+                # Another attempt can get past this. Any other refusal would only repeat.
+                return UploadFailure(
+                    retryable=True,
+                    elapsed=time.monotonic() - started,
+                    status=failed,
+                    url_request=True,
+                    retry_after=retry_after,
+                )
+            if error or not upload_data:
+                API.print_error()
+                console.error("Failed to get upload URL")
+                return None
+            label = f"Uploading build context ({size})"
+            if attempt > 1:
+                label += f", attempt {attempt} of {attempts}"
+            status.update(f"[dim]{label}...[/dim]")
+            return UploadTarget(
+                url=upload_data["uploadUrl"],
+                fields=upload_data["uploadFields"],
+                upload_id=upload_data["uploadId"],
+            )
+
+        def show_progress(sent: int, total: int | None) -> None:
+            # Only on a terminal: outside rich mode, every new status is a line of its own.
+            if console.rich_output and total:
+                status.update(f"[dim]{label}... {sent * 100 // total}%[/dim]")
+
+        def warn(attempt: int, attempts: int, failure: UploadFailure) -> None:
+            again = " Retrying." if failure.retryable and attempt < attempts else ""
+            console.print(
+                f"[yellow]Upload attempt {attempt} of {attempts} failed after "
+                f"{failure.elapsed:.0f}s: {describe_upload_failure(failure)}.{again}[/yellow]"
+            )
+
+        return await upload_build_context(
+            tarball, get_target, on_failure=warn, on_progress=show_progress
+        )
+
+
+def _upload_failed_message(upload: UploadResult) -> str:
+    """What failed and what to do about it, for an upload that gave up."""
+    failure = upload.failure
+    cause = describe_upload_failure(failure) if failure else "unknown error"
+    if failure is None or not failure.retryable:
+        return (
+            f"Could not upload the build context. Error: {cause}.\n\n"
+            "Run the command again. If it fails the same way, contact support."
+        )
+    if failure.url_request and failure.status is not None:
+        advice = (
+            "Pipecat Cloud is busy or having trouble. Wait a minute, then run the command again."
+        )
+    elif failure.status is not None and failure.code != "RequestTimeout":
+        advice = "The storage service returned errors. Wait a minute, then run the command again."
+    else:
+        advice = "Check your network connection and run the command again."
+        if failure.phase == "sending" and not isinstance(failure.error, UploadTimedOut):
+            # A connection closed part way through can be the upload being refused.
+            advice += " If this keeps happening, contact support."
+    return (
+        f"Could not upload the build context after {upload.attempts} attempts. "
+        f"Last error: {cause}.\n\n{advice}"
+    )
 
 
 async def _cloud_build_flow(
@@ -199,29 +293,18 @@ async def _cloud_build_flow(
 
     console.print("[dim]No cached build found, starting new build...[/dim]")
 
-    # Get upload URL
-    with console.status("[dim]Requesting upload URL...[/dim]", spinner="dots"):
-        upload_data, error = await API.build_upload_url(org=org, region=region)
-        if error or not upload_data:
-            console.error("Failed to get upload URL")
-            return None
-
-    # Upload context
-    with console.status(
-        f"[dim]Uploading build context ({format_size(len(build_context.tarball))})...[/dim]",
-        spinner="dots",
-    ):
-        success = await upload_to_s3(
-            tarball=build_context.tarball,
-            upload_url=upload_data["uploadUrl"],
-            upload_fields=upload_data["uploadFields"],
-        )
+    upload = await _upload_build_context(build_context.tarball, org, region)
 
     # Free tarball memory now that upload is done
     del build_context
 
-    if not success:
-        console.error("Failed to upload build context to cloud storage")
+    if upload.upload_id is None:
+        if upload.failure is not None:
+            if upload.failure.url_request:
+                # The API's own error, rendered as for any other API call (and,
+                # in JSON mode, as the JSON error object on stdout).
+                API.print_error()
+            console.error(_upload_failed_message(upload))
         return None
 
     console.print("[green]Upload complete[/green]")
@@ -230,7 +313,7 @@ async def _cloud_build_flow(
     with console.status("[dim]Starting build...[/dim]", spinner="dots"):
         build_result, error = await API.build_create(
             org=org,
-            upload_id=upload_data["uploadId"],
+            upload_id=upload.upload_id,
             region=region,
             dockerfile_path=build_config.dockerfile,
         )

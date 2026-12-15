@@ -9,6 +9,7 @@ without a confirmation or --force.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -707,7 +708,11 @@ class TestRealClient:
         ):
             result = run("buy", NUMBER, "--force", output="plain")
         assert result.exit_code == 1
-        assert "Could not reach the Pipecat Cloud API (ClientConnectorError)" in result.output
+        assert re.search(
+            r"Could not reach the Pipecat Cloud API "
+            r"\(ClientConnectorError \((?:[A-Z][A-Z0-9_]+|errno -?\d+)\)\)",
+            result.output,
+        )
         assert "may have gone through" not in result.output
         assert client.request_never_sent
 

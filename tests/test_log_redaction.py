@@ -11,7 +11,9 @@ test also checks the values really were sent: nothing passes by not being there.
 """
 
 import ast
+import errno
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -25,7 +27,13 @@ from typer.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from pipecatcloud._utils.build_utils import upload_to_s3
+from pipecatcloud._utils import build_utils
+from pipecatcloud._utils.build_utils import (
+    UploadTarget,
+    describe_upload_failure,
+    upload_build_context,
+)
+from pipecatcloud._utils.deploy_utils import BuildConfig
 from pipecatcloud._utils.log_utils import (
     describe_api_error,
     describe_body,
@@ -34,6 +42,7 @@ from pipecatcloud._utils.log_utils import (
 )
 from pipecatcloud.api import _API, CAPABILITIES_HEADER, SECRETS_BULK_WRITE_CAPABILITY
 from pipecatcloud.cli.api import API as CLI_API
+from pipecatcloud.cli.commands.deploy import _cloud_build_flow
 from pipecatcloud.cli.entry_point import entrypoint_cli_typer
 
 runner = CliRunner()
@@ -213,40 +222,88 @@ class TestEveryOtherPath:
         _assert_clean("".join(debug_log))
 
     @pytest.mark.asyncio
-    async def test_a_failed_upload_logs_its_status_and_code_only(self, debug_log):
-        document = (
-            "<Error><Code>SignatureDoesNotMatch</Code>"
-            f"<AWSAccessKeyId>{TOKEN}</AWSAccessKeyId>"
-            f"<StringToSign>{VALUES['KEY_A']}</StringToSign></Error>"
-        )
-        response = MagicMock(status=403)
-        response.text = AsyncMock(return_value=document)
-        context = MagicMock()
-        context.__aenter__ = AsyncMock(return_value=response)
-        context.__aexit__ = AsyncMock(return_value=False)
-        session = MagicMock()
-        session.post = MagicMock(return_value=context)
-        session.__aenter__ = AsyncMock(return_value=session)
-        session.__aexit__ = AsyncMock(return_value=False)
+    async def test_a_failed_upload_logs_its_status_and_code_only(self, debug_log, storage):
+        # The error document echoes every field it was sent, as S3's can.
+        base, received = await storage.answering(storage.Answer(403, "SignatureDoesNotMatch"))
+        url = f"{base}/up?X-Amz-Security-Token={TOKEN}&X-Amz-Credential={VALUES['KEY_B']}"
+        fields = {"policy": VALUES["KEY_A"], "x-amz-security-token": TOKEN}
 
-        with patch.object(aiohttp, "ClientSession", return_value=session):
-            assert await upload_to_s3(b"x", "https://bucket.test/", {"policy": "p"}) is False
+        async def get_target(attempt, attempts):
+            return UploadTarget(url=url, fields=fields, upload_id="u1")
 
-        assert "Upload failed: 403 (SignatureDoesNotMatch)" in "".join(debug_log)
-        _assert_clean("".join(debug_log))
+        result = await upload_build_context(b"x", get_target)
+
+        assert result.failure is not None
+        assert describe_upload_failure(result.failure) == "HTTP 403 (SignatureDoesNotMatch)"
+        # They were sent, and the log saw the attempt.
+        [upload] = received
+        assert TOKEN in upload.query and upload.fields["policy"] == VALUES["KEY_A"]
+        log = "".join(debug_log)
+        assert "Upload attempt 1 of 3 failed after" in log
+        assert "HTTP 403 (SignatureDoesNotMatch)" in log
+        _assert_clean(log)
+        assert VALUES["KEY_B"] not in log
 
     @pytest.mark.asyncio
-    async def test_an_upload_that_raises_logs_its_type_only(self, debug_log):
+    async def test_an_upload_that_raises_logs_its_type_and_errno_only(self, debug_log):
         session = MagicMock()
-        session.post = MagicMock(side_effect=aiohttp.ClientError(f"sent {VALUES['KEY_A']}"))
+        session.post = MagicMock(
+            side_effect=aiohttp.ClientOSError(errno.ECONNRESET, f"sent {VALUES['KEY_A']}")
+        )
         session.__aenter__ = AsyncMock(return_value=session)
         session.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(aiohttp, "ClientSession", return_value=session):
-            assert await upload_to_s3(b"x", "https://bucket.test/", {"policy": "p"}) is False
+        async def get_target(attempt, attempts):
+            return UploadTarget(url=f"https://bucket.test/?t={TOKEN}", fields={}, upload_id="u1")
 
-        assert "Upload error: ClientError" in "".join(debug_log)
-        _assert_clean("".join(debug_log))
+        with (
+            patch.object(aiohttp, "ClientSession", return_value=session),
+            patch.object(build_utils, "UPLOAD_BACKOFF_BASE", 0.0),
+        ):
+            result = await upload_build_context(b"x", get_target)
+
+        assert result.attempts == 3
+        log = "".join(debug_log)
+        reset = errno.errorcode[errno.ECONNRESET]
+        assert log.count(f"ClientOSError ({reset}) while connecting") == 3
+        _assert_clean(log)
+
+    @pytest.mark.asyncio
+    async def test_a_deploy_whose_upload_fails_shows_no_field_or_query(
+        self, debug_log, storage, tmp_path, capsys
+    ):
+        base, received = await storage.answering(storage.Answer(503, "SlowDown"))
+        (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+        api = MagicMock()
+        api.bubble_error.return_value = api
+        api.build_list = AsyncMock(return_value=({"builds": []}, None))
+        api.build_upload_url = AsyncMock(
+            return_value=(
+                {
+                    "uploadUrl": f"{base}/up?X-Amz-Security-Token={TOKEN}",
+                    "uploadFields": {"policy": VALUES["KEY_A"], "x-amz-signature": VALUES["KEY_B"]},
+                    "uploadId": "u1",
+                },
+                None,
+            )
+        )
+
+        with (
+            patch("pipecatcloud.cli.commands.deploy.API", api),
+            patch.object(build_utils, "UPLOAD_BACKOFF_BASE", 0.0),
+        ):
+            build_id = await _cloud_build_flow(
+                BuildConfig(context_dir=str(tmp_path)), region="r1", org="acme", auto_yes=True
+            )
+
+        assert build_id is None
+        assert len(received) == 3
+        assert all(TOKEN in r.query and VALUES["KEY_A"] in r.fields.values() for r in received)
+        out = capsys.readouterr().out
+        assert "HTTP 503 (SlowDown)" in out
+        for text in ("".join(debug_log), out):
+            _assert_clean(text)
+            assert VALUES["KEY_B"] not in text
 
 
 def test_an_uncaught_error_inside_a_host_cli_shows_no_local_variables(tmp_path):
@@ -300,10 +357,13 @@ def test_an_uncaught_error_inside_a_host_cli_shows_no_local_variables(tmp_path):
 SAFE_TO_LOG = {
     "MAX_CONSECUTIVE_POLL_FAILURES",
     "agent_name",
+    "attempt",
+    "attempts",
     "code",
     "consecutive_failures",
     "context_hash",
     "deploy_config_path",
+    "elapsed",
     "exists",
     "is_available",
     "method",
@@ -466,6 +526,45 @@ class TestDescriptions:
         assert describe_exception(ValueError("v")) == "ValueError"
         failure = aiohttp.ClientResponseError(MagicMock(), (), status=503, message="v")
         assert describe_exception(failure) == "ClientResponseError (status 503)"
+
+    def test_an_os_error_is_its_type_and_errno_name(self):
+        # The name the platform gives it: WSAECONNRESET on Windows.
+        reset, refused = errno.errorcode[errno.ECONNRESET], errno.errorcode[errno.ECONNREFUSED]
+        assert reset.endswith("ECONNRESET")
+        error = ConnectionResetError(errno.ECONNRESET, "v")
+        assert describe_exception(error) == f"ConnectionResetError ({reset})"
+        error = aiohttp.ClientOSError(errno.ECONNREFUSED, "v")
+        assert describe_exception(error) == f"ClientOSError ({refused})"
+        assert describe_exception(OSError("v")) == "OSError"
+        assert describe_exception(TimeoutError()) == "TimeoutError"
+
+    def test_a_number_with_no_errno_name_is_shown_as_a_number(self):
+        unknown = max(errno.errorcode) + 1
+        assert describe_exception(OSError(unknown, "v")) == f"OSError (errno {unknown})"
+        assert describe_exception(OSError(-2, "v")) == "OSError (errno -2)"
+
+    def test_a_failed_lookup_is_its_resolver_code_not_an_errno(self):
+        # The resolver's codes are its own, and differ between systems.
+        lookup = socket.gaierror(socket.EAI_NONAME, "v")
+        assert describe_exception(lookup) == f"gaierror (lookup error {socket.EAI_NONAME})"
+        # As aiohttp raises it, with the lookup's error inside.
+        failed = aiohttp.ClientConnectorDNSError(MagicMock(), lookup)
+        assert describe_exception(failed) == (
+            f"ClientConnectorDNSError (lookup error {socket.EAI_NONAME})"
+        )
+
+    def test_an_errno_only_on_the_cause_is_taken_from_it(self):
+        wrapped = aiohttp.ClientOSError(None, "v")
+        wrapped.__cause__ = ConnectionResetError(errno.ECONNRESET, "v")
+        assert describe_exception(wrapped) == f"ClientOSError ({errno.errorcode[errno.ECONNRESET]})"
+
+    def test_a_reset_with_no_number_under_a_failed_write_says_so(self):
+        # aiohttp's failed write, from a write to a connection already closed.
+        wrapped = aiohttp.ClientOSError(None, "v")
+        wrapped.__cause__ = aiohttp.ClientConnectionResetError("v")
+        assert describe_exception(wrapped) == "ClientOSError (connection reset)"
+        reset = aiohttp.ClientConnectionResetError("v")
+        assert describe_exception(reset) == "ClientConnectionResetError"
 
     def test_an_api_error_is_its_code(self):
         assert describe_api_error({"code": "503", "error": "v"}) == "code 503"

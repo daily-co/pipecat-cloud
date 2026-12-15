@@ -51,6 +51,11 @@ def api_method(func):
 SECRETS_WRITE_MAX_RETRIES = 3
 SECRETS_WRITE_MAX_RETRY_AFTER = 30
 
+# An upload URL comes back in well under a second. A request that takes longer
+# than this has hung: it fails as a request that got no answer, which the build
+# upload retries, rather than holding the upload for aiohttp's five minutes.
+BUILD_UPLOAD_URL_TIMEOUT = 30
+
 # How the API says what it takes. A server that writes several fields of a secret
 # set in one request names this capability on its secrets responses, so the CLI
 # knows without trying. One that does not is written one field at a time.
@@ -213,6 +218,7 @@ class _API:
         json: dict | None = None,
         not_found_is_empty: bool = False,
         override_token: str | None = None,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> dict | None:
         # Auto-refresh expired OAuth tokens before making the request.
         # Only runs for CLI usage (self.is_cli) and only when an OAuth
@@ -223,7 +229,8 @@ class _API:
             if new_token is None:
                 logger.debug("Token refresh failed, proceeding with expired token")
 
-        async with aiohttp.ClientSession() as session:
+        # No `timeout` is aiohttp's default: five minutes in all.
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             # Every route comes through here, and a body or a query can hold secret
             # values, so neither is logged, whichever route this is.
             logger.debug(
@@ -1447,7 +1454,8 @@ class _API:
         payload = {}
         if region:
             payload["region"] = region
-        return await self._base_request("POST", url, json=payload) or {}
+        timeout = aiohttp.ClientTimeout(total=BUILD_UPLOAD_URL_TIMEOUT)
+        return await self._base_request("POST", url, json=payload, timeout=timeout) or {}
 
     @property
     def build_upload_url(self):

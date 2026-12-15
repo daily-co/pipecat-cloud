@@ -13,6 +13,9 @@ much is there and what kind of thing it is, and never quotes any of it. Headers 
 not logged at all: they carry the token.
 """
 
+import errno
+import socket
+
 
 def describe_url(url: str) -> str:
     """A URL without its query string, whose values are not for a log."""
@@ -28,12 +31,44 @@ def describe_body(body: object) -> str:
     return type(body).__name__
 
 
+def _os_error_number(exc: BaseException) -> tuple[int, bool] | None:
+    """The OS error number an exception carries, or else the one it was raised
+    from (aiohttp re-raises a failed write without one), and whether it is an
+    errno: a failed name lookup carries the resolver's own code instead."""
+    for source in (exc, exc.__cause__):
+        if isinstance(source, OSError) and isinstance(source.errno, int):
+            lookup = isinstance(source, socket.gaierror) or isinstance(
+                getattr(source, "os_error", None), socket.gaierror
+            )
+            return source.errno, not lookup
+    return None
+
+
 def describe_exception(exc: BaseException) -> str:
-    """An exception's type, and its HTTP status if it has one, without its text."""
+    """An exception's type, and its HTTP status or OS error if it has one,
+    without its text."""
+    name = type(exc).__name__
     status = getattr(exc, "status", None)
-    return (
-        f"{type(exc).__name__} (status {status})" if isinstance(status, int) else type(exc).__name__
-    )
+    if isinstance(status, int):
+        return f"{name} (status {status})"
+    # The error's name or number, never the message beside it: that can quote
+    # the address or the request the failure was about. The name, because the
+    # number differs between systems (ECONNRESET is 54 on macOS, 104 on Linux).
+    number = _os_error_number(exc)
+    if number is None:
+        # aiohttp re-raises a write to a connection the far end reset from an
+        # error that has no number.
+        if not isinstance(exc, ConnectionResetError) and isinstance(
+            exc.__cause__, ConnectionResetError
+        ):
+            return f"{name} (connection reset)"
+        return name
+    code, is_errno = number
+    if not is_errno:
+        # The resolver's code, which differs between systems and isn't an errno.
+        return f"{name} (lookup error {code})"
+    symbol = errno.errorcode.get(code) if code > 0 else None
+    return f"{name} ({symbol})" if symbol else f"{name} (errno {code})"
 
 
 def describe_api_error(error: object) -> str:
