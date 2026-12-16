@@ -649,6 +649,29 @@ class TestBackgroundLoginLifecycle:
         assert state_text() is None
         assert waiters.wait_for_exit() == 0
 
+    @pytest.mark.parametrize(
+        "at_start",
+        ["", 'token = "old-token"\nrefresh_token = "old-refresh"\n'],
+        ids=["no_earlier_sign_in", "an_earlier_sign_in"],
+    )
+    def test_logout_removes_a_sign_in_a_background_login_stored_after_it_started(
+        self, fake, config_file, monkeypatch, at_start
+    ):
+        write_config(config_file, at_start, monkeypatch)
+        fake.route("POST", "/auth/logout", (200, {}))
+
+        def login_finished_first():
+            config_file.write_text('token = "new-token"\nrefresh_token = "new-refresh"\n')
+            return None
+
+        monkeypatch.setattr(pending_login, "cancel_pending_login", login_finished_first)
+
+        result = invoke("logout", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert [r["auth"] for r in fake.sent("POST", "/auth/logout")] == ["Bearer new-token"]
+        assert not config_file.exists()
+
     def test_using_a_personal_access_token_stops_a_pending_login(
         self, fake, config_file, waiters, monkeypatch
     ):

@@ -1599,6 +1599,8 @@ async def logout():
         stopped = pending_login.cancel_pending_login()
     except pending_login.PendingLoginError as e:
         stopped, not_stopped = None, e
+    # A background login may have stored a sign-in since this command started.
+    reload_user_config()
     if config.get("token") is None:
         if not_stopped is not None:
             _fail(_could_not_stop(not_stopped), "state_unavailable")
