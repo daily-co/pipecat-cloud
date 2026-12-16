@@ -130,6 +130,35 @@ def test_describe_deploy_includes_reason_only_when_terminal_failure():
     )
 
 
+def test_is_deploy_in_flight_while_rolling_out():
+    """A deploy applied but not yet ready is still in flight (VAP-95), so
+    `--wait` keeps following it."""
+    assert is_deploy_in_flight({"status": "rolling_out"}) is True
+
+
+def test_describe_deploy_rolling_out_says_the_agent_is_starting():
+    assert describe_deploy({"status": "rolling_out", "commitSha": "abc1234def"}) == (
+        "rolling out (abc1234; agent starting, not ready yet)"
+    )
+
+
+def test_describe_deploy_succeeded_but_not_ready_says_the_agent_is_starting():
+    """An API that marks a deploy succeeded once applied (VAP-95) must not
+    read as the new version serving while the agent isn't ready."""
+    deploy = {"status": "succeeded", "commitSha": "abc1234def"}
+    assert describe_deploy(deploy, ready=False) == (
+        "succeeded (abc1234; agent starting, not ready yet)"
+    )
+    assert describe_deploy(deploy, ready=True) == "succeeded (abc1234)"
+    assert describe_deploy(deploy) == "succeeded (abc1234)"
+
+
+def test_describe_deploy_failed_reason_is_unchanged_by_readiness():
+    assert describe_deploy(
+        {"status": "failed", "commitSha": "abc1234def", "reason": "boom"}, ready=False
+    ) == ("failed (abc1234): boom")
+
+
 def test_binding_summary_dashes_when_unlinked():
     assert binding_summary(None) == "—"
     assert binding_summary({"repoFullName": "a/b", "branch": "main"}) == "a/b@main"
@@ -991,6 +1020,12 @@ class TestReportGitDeployResult:
         )
         assert "continues" in console.print.call_args.args[0]
 
+    def test_in_flight_rollout_reads_as_words_and_exits_zero(self):
+        console = self._report(
+            GitDeployResult(GitDeployWait.IN_FLIGHT, deploy={"status": "rolling_out"})
+        )
+        assert "Still rolling out after waiting" in console.print.call_args.args[0]
+
     def test_superseded_names_the_newer_commit_and_exits_zero(self):
         console = self._report(GitDeployResult(GitDeployWait.SUPERSEDED, superseded_by="999abcdef"))
         assert "999abcd" in console.print.call_args.args[0]
@@ -1047,6 +1082,30 @@ def test_git_status_rows_name_the_origin_of_a_mismatched_commit():
     )
     assert "daily-co/legacy@old" in rows["Running Commit"]
     assert "not the current link" in rows["Running Commit"]
+
+
+def _linked_with_deploy(**extra):
+    return {
+        "git": {"repoFullName": "daily-co/bot", "branch": "main"},
+        "latestDeploy": {"status": "succeeded", "commitSha": "abc1234def"},
+        **extra,
+    }
+
+
+def test_git_status_rows_flag_a_succeeded_deploy_whose_agent_is_not_ready():
+    rows = dict(_git_status_rows(_linked_with_deploy(ready=False)))
+    assert rows["Latest Deploy"] == "succeeded (abc1234; agent starting, not ready yet)"
+
+
+def test_git_status_rows_leave_a_ready_agents_deploy_alone():
+    rows = dict(_git_status_rows(_linked_with_deploy(ready=True)))
+    assert rows["Latest Deploy"] == "succeeded (abc1234)"
+
+
+def test_git_status_rows_ignore_readiness_of_an_agent_scaled_to_zero():
+    """Max 0 agents is never ready by design, so it says nothing about a deploy."""
+    rows = dict(_git_status_rows(_linked_with_deploy(ready=False, autoScaling={"maxReplicas": 0})))
+    assert rows["Latest Deploy"] == "succeeded (abc1234)"
 
 
 def test_git_status_rows_report_the_default_dockerfile_path():

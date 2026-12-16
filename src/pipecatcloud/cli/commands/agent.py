@@ -154,6 +154,20 @@ def _environment_status_rows(data: dict, project_name: str | None) -> list[tuple
     ]
 
 
+def _agent_ready(data: dict) -> bool | None:
+    """Whether the agent is ready, or None when its readiness says nothing.
+
+    An agent scaled to zero agents (max 0) is never ready, by design, so its
+    `ready: false` is no sign of a deploy still starting.
+    """
+    ready = data.get("ready")
+    if not isinstance(ready, bool):
+        return None
+    if (data.get("autoScaling") or {}).get("maxReplicas") == 0:
+        return None
+    return ready
+
+
 def _git_status_rows(data: dict) -> list[tuple[str, str]]:
     """GitHub rows for `agent status`, empty for an agent with no binding.
 
@@ -210,7 +224,7 @@ def _git_status_rows(data: dict) -> list[tuple[str, str]]:
 
     latest = data.get("latestDeploy")
     if latest:
-        rows.append(("Latest Deploy", describe_deploy(latest)))
+        rows.append(("Latest Deploy", describe_deploy(latest, _agent_ready(data))))
     return rows
 
 

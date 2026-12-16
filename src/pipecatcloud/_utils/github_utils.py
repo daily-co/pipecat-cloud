@@ -26,8 +26,12 @@ DEFAULT_DOCKERFILE_PATH = "Dockerfile"
 _REF_BRANCH_PREFIX = "refs/heads/"
 
 # Deploy-intent states that mean an attempt is still in flight. Anything else
-# is terminal, which is what the --wait polling keys off.
-IN_FLIGHT_DEPLOY_STATUSES = ("pending", "building", "deploying")
+# is terminal, which is what the --wait polling keys off. `rolling_out` is
+# a deploy applied and waiting for its agent to become ready (VAP-95).
+IN_FLIGHT_DEPLOY_STATUSES = ("pending", "building", "deploying", "rolling_out")
+
+# What the agent's status adds to a deploy that is applied but not serving yet.
+AGENT_STARTING = "agent starting, not ready yet"
 
 
 def is_valid_repo_full_name(repo_full_name: str) -> bool:
@@ -90,13 +94,29 @@ def binding_summary(git: dict | None) -> str:
     return f"{git.get('repoFullName', '?')}@{git.get('branch', '?')}"
 
 
-def describe_deploy(deploy: dict | None) -> str:
-    """A deploy attempt as `status (abc1234)`, with its reason when it failed."""
+def describe_deploy_status(status: str | None) -> str:
+    """A deploy-intent status as words: `rolling_out` reads `rolling out`."""
+    return (status or "unknown").replace("_", " ")
+
+
+def describe_deploy(deploy: dict | None, ready: bool | None = None) -> str:
+    """A deploy attempt as `status (abc1234)`, with its reason when it failed.
+
+    `ready` is the agent's readiness, when known. A deploy rolling out is
+    still starting by definition. One reported `succeeded` while the agent
+    isn't ready comes from an API that marks a deploy succeeded once it is
+    applied, before its agent is serving (VAP-95), so it says so rather than
+    let "succeeded" read as "the new version is serving".
+    """
     if not deploy:
         return "—"
     status = deploy.get("status", "unknown")
     sha = deploy.get("commitSha")
-    text = f"{status} ({short_sha(sha)})" if sha else status
+    notes = [short_sha(sha)] if sha else []
+    if status == "rolling_out" or (status == "succeeded" and ready is False):
+        notes.append(AGENT_STARTING)
+    label = describe_deploy_status(status)
+    text = f"{label} ({'; '.join(notes)})" if notes else label
     reason = deploy.get("reason")
     if reason and status in ("failed", "cancelled"):
         text += f": {reason}"
