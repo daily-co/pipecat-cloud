@@ -130,6 +130,18 @@ def test_describe_deploy_includes_reason_only_when_terminal_failure():
     )
 
 
+def test_is_deploy_in_flight_while_rolling_out():
+    """A deploy applied but not yet ready is still in flight (VAP-95), so
+    `--wait` keeps following it."""
+    assert is_deploy_in_flight({"status": "rolling_out"}) is True
+
+
+def test_describe_deploy_rolling_out_says_the_agent_is_starting():
+    assert describe_deploy({"status": "rolling_out", "commitSha": "abc1234def"}) == (
+        "rolling out (abc1234; agent starting, not ready yet)"
+    )
+
+
 def test_binding_summary_dashes_when_unlinked():
     assert binding_summary(None) == "—"
     assert binding_summary({"repoFullName": "a/b", "branch": "main"}) == "a/b@main"
@@ -956,6 +968,39 @@ async def test_follow_git_deploy_reports_an_unfinished_attempt_as_in_flight():
     assert result.deploy == {"status": "building", "commitSha": "abc"}
 
 
+@pytest.mark.asyncio
+async def test_follow_git_deploy_gives_a_rollout_its_own_budget():
+    """A slow build must not leave the rollout less time than the API takes to
+    fail it, or `--wait` reports a rollout about to fail as still in flight."""
+    from pipecatcloud._utils import deploy_utils
+
+    mock_api = MagicMock()
+    responses = [
+        ({"latestDeploy": {"status": "building", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "rolling_out", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "rolling_out", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "failed", "commitSha": "abc"}}, None),
+    ]
+    mock_api.bubble_error.return_value.agent = AsyncMock(side_effect=responses)
+    wait = deploy_utils.GIT_DEPLOY_WAIT_SECONDS
+    rollout = deploy_utils.GIT_ROLLOUT_WAIT_SECONDS
+    # Start; check 1 (building); check 2 (rolling out, 19 min in), then the
+    # rollout's budget starts; check 3 past the first deadline but inside the
+    # rollout's; check 4 sees it fail.
+    clock = [0.0, 0.0, wait - 60, wait - 60, wait + 60, wait - 60 + rollout - 1]
+    with (
+        patch("pipecatcloud.cli.api.API", mock_api),
+        patch.object(deploy_utils.asyncio, "sleep", new_callable=AsyncMock),
+        patch.object(deploy_utils.time, "monotonic", side_effect=clock),
+    ):
+        result = await deploy_utils.follow_git_deploy(
+            agent_name="my-agent", org="test-org", commit_sha="abc"
+        )
+
+    assert result.outcome is GitDeployWait.TERMINAL
+    assert result.deploy == {"status": "failed", "commitSha": "abc"}
+
+
 class TestReportGitDeployResult:
     """Exit codes carry the CI contract: only an observed failure and a
     never-observed deploy are non-zero."""
@@ -990,6 +1035,12 @@ class TestReportGitDeployResult:
             GitDeployResult(GitDeployWait.IN_FLIGHT, deploy={"status": "building"})
         )
         assert "continues" in console.print.call_args.args[0]
+
+    def test_in_flight_rollout_reads_as_words_and_exits_zero(self):
+        console = self._report(
+            GitDeployResult(GitDeployWait.IN_FLIGHT, deploy={"status": "rolling_out"})
+        )
+        assert "Still rolling out after waiting" in console.print.call_args.args[0]
 
     def test_superseded_names_the_newer_commit_and_exits_zero(self):
         console = self._report(GitDeployResult(GitDeployWait.SUPERSEDED, superseded_by="999abcdef"))
@@ -1047,6 +1098,22 @@ def test_git_status_rows_name_the_origin_of_a_mismatched_commit():
     )
     assert "daily-co/legacy@old" in rows["Running Commit"]
     assert "not the current link" in rows["Running Commit"]
+
+
+def _linked_with_deploy(**extra):
+    return {
+        "git": {"repoFullName": "daily-co/bot", "branch": "main"},
+        "latestDeploy": {"status": "succeeded", "commitSha": "abc1234def"},
+        **extra,
+    }
+
+
+def test_git_status_rows_take_succeeded_at_its_word_whatever_the_readiness():
+    """Since VAP-95 a deploy succeeds only once its agent is ready, so a later
+    `ready: false` (a crash, or scaling down) says nothing about the deploy."""
+    for ready in (True, False):
+        rows = dict(_git_status_rows(_linked_with_deploy(ready=ready)))
+        assert rows["Latest Deploy"] == "succeeded (abc1234)"
 
 
 def test_git_status_rows_report_the_default_dockerfile_path():
@@ -1272,3 +1339,16 @@ class TestValidateGitSourceCombination:
     def test_git_with_a_profile_is_fine(self):
         config = DeployConfigParams(git=self.GIT, agent_profile="agent-1x")
         assert validate_git_source_combination(config) is None
+
+
+def test_requests_name_the_rolling_out_capability():
+    """The API shows `rolling_out` only to a client that names it."""
+    from pipecatcloud.api import (
+        _API,
+        CLIENT_CAPABILITIES_HEADER,
+        DEPLOY_ROLLING_OUT_CAPABILITY,
+    )
+
+    headers = _API(token="t")._configure_headers()
+    assert headers[CLIENT_CAPABILITIES_HEADER] == DEPLOY_ROLLING_OUT_CAPABILITY
+    assert _API()._configure_headers()[CLIENT_CAPABILITIES_HEADER] == "deploy-rolling-out"
