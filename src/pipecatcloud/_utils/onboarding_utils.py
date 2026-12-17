@@ -266,14 +266,22 @@ async def redeem_trial_code(api: "_API", org: str, code: str) -> TrialCodeResult
 def onboarding_answer_outcome(data: Any) -> Literal["created", "joined"] | None:
     """What an onboarding answer says happened, or None when it doesn't say.
 
-    A new organization's answer carries its Daily domain, Stripe customer and
-    trial-code flag. An invited account is joined to the organizations it was
-    invited to instead, and that answer is the user and one of those
-    organizations (null when none of them exists any more). Anything else, such
-    as an answer whose body could not be read, says neither.
+    An answer's `outcome`, "created" or "joined", says it outright and is taken
+    over anything its shape suggests. Any other `outcome` says neither: a value
+    added after this client was written must not be read as a creation, which
+    would redeem a trial code. An answer without one is read by its shape. A
+    new organization's answer carries its Daily domain, Stripe customer and
+    trial-code flag. An invited
+    account is joined to the organizations it was invited to instead, and that
+    answer is the user and one of those organizations (null when none of them
+    exists any more). Anything else, such as an answer whose body could not be
+    read, says neither.
     """
     if not isinstance(data, dict):
         return None
+    outcome = data.get("outcome")
+    if outcome is not None:
+        return outcome if outcome in ("created", "joined") else None
     if any(key in data for key in ("dailyDomain", "stripeCustomerId", "trialCodeApplied")):
         return "created"
     if "user" in data and "organization" in data:
@@ -299,11 +307,15 @@ class OnboardOutcome:
     # used because the account joined an organization it was invited to.
     unused_org_name: str | None = None
     unused_display_name: str | None = None
+    # False when `organization` was not stored as the active one: the token
+    # came from PIPECAT_TOKEN, not the sign-in in the credentials file.
+    active_organization_set: bool = True
 
     def to_json(self) -> dict:
         return {
             "outcome": self.outcome,
             "organization": self.organization.to_json(),
+            "active_organization_set": self.active_organization_set,
             "joined_organizations": [o.to_json() for o in self.joined_organizations],
             "other_organizations": [o.to_json() for o in self.other_organizations],
             "trial_code": self.trial_code.to_json() if self.trial_code else None,

@@ -723,11 +723,15 @@ class TestOnboardBilling:
             (502, {"error": "Stripe unavailable"}),
             (500, {"error": "Internal error"}),
             (200, {"unexpected": True}),
+            # A refusal whose body says nothing is still a refusal.
+            (404, {}),
+            (500, None),
         ],
     )
     def test_unknown_readiness_never_fails_the_command(self, api_server, config_file, answer):
         result = self._onboard(api_server, answer)
 
+        assert result.exception is None or isinstance(result.exception, SystemExit)
         assert result.exit_code == 0, result.output
         assert "Could not check whether billing is set up" in result.output
         assert "https://pipecat.daily.co/my-workspace/settings/billing" in result.output
@@ -765,6 +769,7 @@ class TestOnboardJson:
         assert jsonlib.loads(result.stdout) == {
             "outcome": "created",
             "organization": {"name": "my-workspace", "verbose_name": "My Workspace"},
+            "active_organization_set": True,
             "joined_organizations": [],
             "other_organizations": [],
             "trial_code": {"applied": True, "reason": None, "message": None},
@@ -1534,3 +1539,255 @@ class TestAnUnrecognizedOnboardingAnswer:
         assert error["reason"] == "outcome_unknown"
         assert "auth onboard again" in error["error"]
         assert "invitation" not in error["error"]
+
+
+class TestARefusalWithAnEmptyBody:
+    """A refusal whose body says nothing is reported as the API's error, never
+    raised out of the command as a traceback."""
+
+    def test_the_onboarding_request_is_reported_and_not_raised(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (409, {}))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.exit_code == 1
+        assert jsonlib.loads(result.stdout) == {"error": {"error": "Conflict", "code": "409"}}
+        assert "org" not in stored(config_file)
+
+    def test_billing_status_is_unknown_after_the_organization_is_stored(
+        self, api_server, config_file
+    ):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace")))
+        api_server.route("GET", billing_path("my-workspace"), (404, {}))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert payload["outcome"] == "created"
+        assert payload["billing"] is None
+        assert payload["billing_url"] == "https://pipecat.daily.co/my-workspace/settings/billing"
+        assert stored(config_file)["org"] == "my-workspace"
+
+
+class TestAnExplicitTokenDoesNotStoreItsOrganization:
+    """With PIPECAT_TOKEN set, onboarding runs as that token's account, which
+    can be another account than the credentials file's. Its organization is not
+    stored in the file: a later command without the variable would send the
+    file's token for it, and the API would refuse it."""
+
+    def _env_token(self, config_file, monkeypatch, file_text='token = "file-token"\n'):
+        write_config(config_file, file_text, monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        monkeypatch.setattr(API, "token", "env-token")
+
+    def test_a_created_organization_is_not_stored(self, api_server, config_file, monkeypatch):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 0, result.output
+        assert "org" not in stored(config_file)
+        assert stored(config_file)["token"] == "file-token"
+        assert "Created organization Mine (my-workspace)" in result.output
+        assert "It is now your active organization" not in result.output
+        assert "not saved as your active organization" in result.output
+        assert "PIPECAT_ORG=my-workspace" in result.output
+
+    def test_the_files_own_organization_is_left_alone(self, api_server, config_file, monkeypatch):
+        self._env_token(config_file, monkeypatch, 'token = "file-token"\norg = "file-org"\n')
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, joined("acme", "Acme")))
+        api_server.route("GET", billing_path("acme"), (200, READY))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file)["org"] == "file-org"
+        assert "Joined organization Acme (acme)" in result.output
+        assert "PIPECAT_ORG=acme" in result.output
+
+    def test_with_several_organizations_it_says_to_set_pipecat_org(
+        self, api_server, config_file, monkeypatch
+    ):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list(("acme", "Acme"), ("beta", "Beta")))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 1
+        assert "org" not in stored(config_file)
+        assert "set PIPECAT_ORG" in result.output
+        assert "organizations select" not in result.output
+
+    def test_json_says_it_was_not_set(self, api_server, config_file, monkeypatch):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert payload["organization"]["name"] == "my-workspace"
+        assert payload["active_organization_set"] is False
+        assert "PIPECAT_ORG=my-workspace" in result.stderr
+        assert "org" not in stored(config_file)
+
+    def test_an_unrecognized_answer_is_not_stored(self, api_server, config_file, monkeypatch):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list(), org_list(("my-workspace", "Mine")))
+        api_server.route("POST", ONBOARDING, (200, {}))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 0, result.output
+        assert "org" not in stored(config_file)
+        assert "PIPECAT_ORG=my-workspace" in result.output
+
+    def test_a_rerun_does_not_store_the_only_organization(
+        self, api_server, config_file, monkeypatch
+    ):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        result = invoke("onboard", output="json")
+
+        assert result.exit_code == 1
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "has_organization"
+        assert error["active_organization_set"] is False
+        assert "PIPECAT_ORG=acme" in error["error"]
+
+    def test_the_stored_token_given_as_the_variable_is_the_stored_sign_in(
+        self, api_server, config_file, monkeypatch
+    ):
+        self._env_token(config_file, monkeypatch, 'token = "env-token"\n')
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file)["org"] == "my-workspace"
+        assert "It is now your active organization" in result.output
+
+    def test_login_stores_the_organization_it_sets_up(self, api_server, config_file, monkeypatch):
+        # Login stores its own sign-in first, so the organization belongs to it
+        # whatever PIPECAT_TOKEN holds.
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        tty, prompts = interactive(["my-workspace", "Mine"])
+        with sign_in(), tty, prompts:
+            result = invoke("login")
+
+        assert result.exit_code == 0, result.output
+        saved = stored(config_file)
+        assert saved["token"] == "new-token"
+        assert saved["org"] == "my-workspace"
+
+
+class TestAnExplicitOnboardingOutcome:
+    """The answer's `outcome` says whether an organization was created or the
+    account joined invited ones. It wins over the answer's shape; a value this
+    client does not know says neither, and an answer without it is read by shape."""
+
+    @pytest.mark.parametrize(
+        "answer, expected",
+        [
+            ({**created("acme"), "outcome": "created"}, "created"),
+            ({**joined("acme", "Acme"), "outcome": "created"}, "created"),
+            ({"outcome": "created"}, "created"),
+            ({**joined("acme", "Acme"), "outcome": "joined"}, "joined"),
+            ({**created("acme"), "outcome": "joined"}, "joined"),
+            ({"outcome": "joined"}, "joined"),
+        ],
+    )
+    def test_an_explicit_outcome_wins(self, answer, expected):
+        assert onboarding_utils.onboarding_answer_outcome(answer) == expected
+
+    @pytest.mark.parametrize(
+        "answer, expected",
+        [
+            ({**created("acme"), "outcome": "merged"}, None),
+            ({**joined("acme", "Acme"), "outcome": "merged"}, None),
+            ({**created("acme"), "outcome": ["joined"]}, None),
+            ({**created("acme"), "outcome": "Joined"}, None),
+            ({"user": {"id": "u1"}, "outcome": "merged"}, None),
+        ],
+    )
+    def test_an_unrecognized_outcome_says_neither(self, answer, expected):
+        assert onboarding_utils.onboarding_answer_outcome(answer) == expected
+
+    def test_a_null_outcome_is_read_by_shape(self):
+        answer = {**joined("acme", "Acme"), "outcome": None}
+        assert onboarding_utils.onboarding_answer_outcome(answer) == "joined"
+
+    def test_an_unrecognized_outcome_redeems_no_trial_code(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
+        api_server.route(
+            "POST", ONBOARDING, (200, {**created("acme", "Acme"), "outcome": "existing"})
+        )
+        api_server.route("GET", billing_path("acme"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "acme", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 0, result.output
+        assert "Created" not in result.output
+        assert api_server.sent("POST", redeem_path("acme")) == []
+
+    @pytest.mark.parametrize(
+        "answer, expected",
+        [
+            (created("acme"), "created"),
+            (joined("acme", "Acme"), "joined"),
+            ({}, None),
+            ("ok", None),
+        ],
+    )
+    def test_an_absent_outcome_falls_back_to_the_shape(self, answer, expected):
+        assert onboarding_utils.onboarding_answer_outcome(answer) == expected
+
+    def test_joined_on_a_created_shape_redeems_no_trial_code(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
+        api_server.route(
+            "POST", ONBOARDING, (200, {**created("acme", "Acme"), "outcome": "joined"})
+        )
+        api_server.route("GET", billing_path("acme"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "mine", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 0, result.output
+        assert "Joined organization Acme (acme) through a pending invitation" in result.output
+        assert "Created" not in result.output
+        assert api_server.sent("POST", redeem_path("acme")) == []
+        assert "joined an existing organization" in result.output
+        assert stored(config_file)["org"] == "acme"
+
+    def test_created_on_a_joined_shape_redeems_the_trial_code(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route(
+            "POST", ONBOARDING, (200, {**joined("my-workspace", "Mine"), "outcome": "created"})
+        )
+        api_server.route("POST", redeem_path("my-workspace"), (200, {"trialCodeApplied": True}))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 0, result.output
+        assert "Created organization Mine (my-workspace)" in result.output
+        assert len(api_server.sent("POST", redeem_path("my-workspace"))) == 1
+        assert "Trial code applied" in result.output

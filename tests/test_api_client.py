@@ -559,12 +559,12 @@ def _session_answering(*responses):
     return lambda *a, **k: _Session()
 
 
-def _response(status, body):
+def _response(status, body, reason: str | None = "Reason"):
     class _Resp:
         def __init__(self):
             self.status = status
             self.ok = status < 400
-            self.reason = "Reason"
+            self.reason = reason
             self.headers = {}
 
         async def json(self):
@@ -760,3 +760,94 @@ class TestRequestsThatGetNoResponse:
                 await api.github_installation(org="o")
 
         assert api.no_response() is True
+
+
+def _response_without_json(status, reason="Reason"):
+    """A refusal whose body is not JSON (an HTML page from a proxy, say)."""
+    resp = _response(status, None, reason)
+
+    async def _json():
+        raise aiohttp.ContentTypeError(MagicMock(), ())
+
+    resp.json = _json
+    return resp
+
+
+class TestARefusalWithoutAnErrorBody:
+    """A refusal whose body says nothing (`{}`, no body, not JSON) is still the
+    API refusing the request. It comes back as the error, in the API's shape,
+    rather than raising out of the wrapper as if nothing had been recorded."""
+
+    @pytest.fixture
+    def api_client(self):
+        return _API(token="test-token", is_cli=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, None, [], ""])
+    async def test_an_empty_body_comes_back_as_the_error(self, api_client, body):
+        with patch("aiohttp.ClientSession", _session_answering(_response(404, body))):
+            found, error = await api_client.bubble_error().organization_billing_status(org="o")
+
+        assert (found, error) == (None, {"error": "Reason", "code": "404"})
+        assert api_client.error_status == 404
+        assert api_client.no_response() is False
+
+    @pytest.mark.asyncio
+    async def test_a_body_that_is_not_json_comes_back_as_the_error(self, api_client):
+        session = _session_answering(_response_without_json(502, "Bad Gateway"))
+        with patch("aiohttp.ClientSession", session):
+            found, error = await api_client.bubble_error().organization_billing_status(org="o")
+
+        assert (found, error) == (None, {"error": "Bad Gateway", "code": "502"})
+        assert api_client.error_status == 502
+
+    @pytest.mark.asyncio
+    async def test_without_a_reason_the_status_is_named(self, api_client):
+        resp = _response(500, {}, reason=None)
+        with patch("aiohttp.ClientSession", _session_answering(resp)):
+            _, error = await api_client.bubble_error().organization_billing_status(org="o")
+
+        assert error == {"error": "HTTP 500", "code": "500"}
+
+    @pytest.mark.asyncio
+    async def test_an_empty_unauthorized_one_says_to_sign_in_again(self, api_client):
+        with (
+            patch("aiohttp.ClientSession", _session_answering(_response(401, {}))),
+            patch("pipecatcloud._utils.console_utils.console") as console,
+        ):
+            found, error = await api_client.organization_billing_status(org="o")
+
+        assert (found, error) == (None, {"error": "Reason", "code": "401"})
+        console.unauthorized.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_the_sdk_gets_an_agent_start_error(self):
+        from pipecatcloud.exception import AgentStartError
+
+        api = _API(token="test-token", is_cli=False)
+        with patch("aiohttp.ClientSession", _session_answering(_response(500, {}))):
+            with pytest.raises(AgentStartError):
+                await api.organization_billing_status(org="o")
+
+        assert api.error == {"error": "Reason", "code": "500"}
+
+
+class TestUsesStoredSignIn:
+    """Whether the client's token is the sign-in stored in the credentials
+    file, whose refresh token and active organization belong to it."""
+
+    @pytest.fixture(autouse=True)
+    def _stored(self, monkeypatch):
+        import pipecatcloud.cli.config as cli_config
+
+        monkeypatch.setattr(cli_config, "user_config", {"token": "file-token"})
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+
+    def test_the_files_token(self):
+        assert _API(token="file-token", is_cli=True).uses_stored_sign_in() is True
+
+    def test_a_token_from_the_environment(self):
+        assert _API(token="env-token", is_cli=True).uses_stored_sign_in() is False
+
+    def test_no_token(self):
+        assert _API(token=None, is_cli=True).uses_stored_sign_in() is False

@@ -132,6 +132,19 @@ class _API:
         """Check if the current token is a Personal Access Token."""
         return bool(self.token and self.token.startswith("pcc_pat_"))
 
+    def uses_stored_sign_in(self) -> bool:
+        """Whether this client's token is the sign-in stored in the credentials
+        file, rather than one given another way: as PIPECAT_TOKEN, say.
+
+        What the file keeps beside its token (the refresh token, the expiry and
+        the active organization) belongs to that sign-in's account, which can be
+        another account than the token in use. Only the stored sign-in reads or
+        writes them.
+        """
+        from pipecatcloud.cli.config import config as cli_config
+
+        return bool(self.token) and self.token == cli_config.get("token", use_env=False)
+
     def _is_token_expired(self) -> bool:
         """Check if the current OAuth token is near expiry.
 
@@ -145,10 +158,10 @@ class _API:
         if self._is_pat():
             return False
 
-        from pipecatcloud.cli.config import config as cli_config
-
-        if not self.token or self.token != cli_config.get("token", use_env=False):
+        if not self.uses_stored_sign_in():
             return False
+
+        from pipecatcloud.cli.config import config as cli_config
 
         return _expires_soon(cli_config.get("token_expires_at", use_env=False))
 
@@ -316,15 +329,17 @@ class _API:
                 self.error_retry_after = response.headers.get("Retry-After")
                 # Extract PCC error code, where applicable
                 try:
-                    # Try to parse the error as JSON
                     error_data = await response.json()
-                    self.error = error_data
                 except Exception:
-                    # Fallback structure matching API format
-                    self.error = {
-                        "error": response.reason or "Bad Request",
-                        "code": str(response.status),
-                    }
+                    error_data = None
+                # A refusal whose body says nothing (`{}`, no body, or not JSON)
+                # is recorded in the API's error shape. Left empty, `self.error`
+                # reads as no error at all, and `create_api_method` would raise
+                # the HTTP error instead of returning it to the caller.
+                self.error = error_data or {
+                    "error": response.reason or f"HTTP {response.status}",
+                    "code": str(response.status),
+                }
                 response.raise_for_status()
 
             # 204 has no body, and Express strips Content-Type with it, so
