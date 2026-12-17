@@ -1331,3 +1331,16 @@ class TestValidateGitSourceCombination:
     def test_git_with_a_profile_is_fine(self):
         config = DeployConfigParams(git=self.GIT, agent_profile="agent-1x")
         assert validate_git_source_combination(config) is None
+
+
+def test_requests_name_the_rolling_out_capability():
+    """The API shows `rolling_out` only to a client that names it."""
+    from pipecatcloud.api import (
+        _API,
+        CLIENT_CAPABILITIES_HEADER,
+        DEPLOY_ROLLING_OUT_CAPABILITY,
+    )
+
+    headers = _API(token="t")._configure_headers()
+    assert headers[CLIENT_CAPABILITIES_HEADER] == DEPLOY_ROLLING_OUT_CAPABILITY
+    assert _API()._configure_headers()[CLIENT_CAPABILITIES_HEADER] == "deploy-rolling-out"
