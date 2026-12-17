@@ -67,6 +67,12 @@ TELEPHONY_NUMBERS_CAPABILITY = "telephony-numbers"
 _NEVER_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError, aiohttp.InvalidURL)
 
 
+# The longest a token refresh waits to learn where to send the refresh token (the
+# API server's OAuth config, then the provider's discovery document). It is found
+# before the refresh lock is taken, so this delays only the command waiting.
+REFRESH_DISCOVERY_TIMEOUT_SECONDS = 15.0
+
+
 def _expires_soon(expires_at) -> bool:
     """Whether a stored token's expiry has come, or comes within the minute: it
     is refreshed that early so it doesn't expire during a request. False without
@@ -181,13 +187,27 @@ class _API:
         # dependency at module load time. Importing here (at call time)
         # breaks the cycle.
         from pipecatcloud._utils.pending_login import REFRESH_TIMEOUT_SECONDS, refresh_lock
-        from pipecatcloud.cli.commands.auth import refresh_access_token
+        from pipecatcloud.cli.commands.auth import (
+            discover_refresh_endpoint,
+            refresh_access_token,
+        )
         from pipecatcloud.cli.config import config as cli_config
         from pipecatcloud.cli.config import reload_user_config
 
         refresh_token = cli_config.get("refresh_token", use_env=False)
         if not refresh_token:
             return None
+
+        # Where to send it, found before the lock: that needs none, so no other
+        # command waits on it, and it takes none of the token request's time.
+        # Without it this command can't refresh, but can still use a token another
+        # command stored.
+        endpoint = None
+        try:
+            async with asyncio.timeout(REFRESH_DISCOVERY_TIMEOUT_SECONDS):
+                endpoint = await discover_refresh_endpoint()
+        except TimeoutError:
+            logger.debug("Token refresh config fetch timed out")
 
         # One command at a time, whether or not a login waits in the background:
         # a provider that rotates refresh tokens can revoke the sign-in when the
@@ -197,15 +217,25 @@ class _API:
             # while this one waited for the lock.
             reload_user_config()
             stored_refresh = cli_config.get("refresh_token", use_env=False)
-            stored_expires_at = cli_config.get("token_expires_at", use_env=False)
-            if stored_refresh != refresh_token or not _expires_soon(stored_expires_at):
-                logger.debug("The stored sign-in changed before this refresh; using it")
+            if not _expires_soon(cli_config.get("token_expires_at", use_env=False)):
+                logger.debug("The stored sign-in was renewed before this refresh; using it")
                 return self._use_stored_token()
-            # Bounded, since other commands wait for it: the requests' own timeouts
-            # allow minutes.
+            if stored_refresh != refresh_token:
+                # Changed, and expiring as well (another command refreshed it long
+                # ago, say): refresh what is stored. Without a refresh token (a
+                # Personal Access Token), it is used as it is.
+                if not stored_refresh:
+                    return self._use_stored_token()
+                refresh_token = stored_refresh
+            if endpoint is None:
+                return None
+            # Only the token request, bounded on its own: other commands wait for
+            # it, and a request's own timeout allows minutes. Its answer can carry
+            # the only copy of a rotated refresh token, so nothing else shares the
+            # bound.
             try:
                 async with asyncio.timeout(REFRESH_TIMEOUT_SECONDS):
-                    tokens = await refresh_access_token(refresh_token)
+                    tokens = await refresh_access_token(refresh_token, endpoint)
             except TimeoutError:
                 logger.debug("Token refresh timed out")
                 return None

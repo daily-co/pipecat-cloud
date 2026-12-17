@@ -44,6 +44,9 @@ from pipecatcloud.cli.entry_point import entrypoint_cli_typer
 
 runner = CliRunner()
 
+# Where a token refresh is sent. The fake API here has no OAuth config to discover.
+REFRESH_ENDPOINT = auth.RefreshEndpoint("https://auth.example.com/token", "c")
+
 ORGS = "/v1/organizations"
 USERS = "/v1/users"
 ONBOARDING = "/v1/onboarding"
@@ -1341,9 +1344,15 @@ class TestRequiresLoginResolvesTheOrganization:
         api_server.route("GET", "/v1/organizations/acme/secrets", (200, {"sets": []}))
         refreshed = {"access_token": "fresh-token", "refresh_token": "r2", "expires_in": 3600}
 
-        with patch(
-            "pipecatcloud.cli.commands.auth.refresh_access_token",
-            new=AsyncMock(return_value=refreshed),
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth.discover_refresh_endpoint",
+                new=AsyncMock(return_value=REFRESH_ENDPOINT),
+            ),
+            patch(
+                "pipecatcloud.cli.commands.auth.refresh_access_token",
+                new=AsyncMock(return_value=refreshed),
+            ),
         ):
             result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
 
@@ -1405,10 +1414,16 @@ class TestAnExplicitTokenIsNeverRefreshed:
         api_server.route("GET", ORGS, org_list())
         refreshed = {"access_token": "fresh-token", "refresh_token": "r2", "expires_in": 3600}
 
-        with patch(
-            "pipecatcloud.cli.commands.auth.refresh_access_token",
-            new=AsyncMock(return_value=refreshed),
-        ) as refresh:
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth.discover_refresh_endpoint",
+                new=AsyncMock(return_value=REFRESH_ENDPOINT),
+            ),
+            patch(
+                "pipecatcloud.cli.commands.auth.refresh_access_token",
+                new=AsyncMock(return_value=refreshed),
+            ) as refresh,
+        ):
             runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
 
         refresh.assert_awaited_once()

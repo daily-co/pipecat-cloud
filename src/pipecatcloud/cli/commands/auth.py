@@ -507,30 +507,47 @@ async def _exchange_code(
             return await resp.json()
 
 
-async def refresh_access_token(refresh_token: str) -> dict | None:
-    """Refresh an OAuth access token. Returns new token dict or None on failure.
+@dataclass(frozen=True)
+class RefreshEndpoint:
+    """Where a token refresh is sent: the token endpoint, and the client ID."""
 
-    Called by the API client when it detects an expired token.
-    Fetches OAuth config from the discovery endpoint to get the token URL
-    and client ID — no hardcoded values.
-    """
+    token_url: str
+    client_id: str
+
+
+async def discover_refresh_endpoint() -> RefreshEndpoint | None:
+    """Discover where a token refresh is sent, from the API server's OAuth config
+    and the provider's discovery document: no hardcoded values. None on failure."""
     try:
         oauth_config = await _fetch_oauth_config()
         oidc = await _fetch_oidc_discovery(oauth_config["issuer"])
-        token_url = oidc["token_endpoint"]
-        client_id = oauth_config["client_id"]
+        return RefreshEndpoint(oidc["token_endpoint"], oauth_config["client_id"])
     except Exception as e:
         logger.debug(f"Token refresh config fetch failed: {describe_exception(e)}")
         return None
 
+
+async def refresh_access_token(
+    refresh_token: str, endpoint: RefreshEndpoint | None = None
+) -> dict | None:
+    """Refresh an OAuth access token. Returns new token dict or None on failure.
+
+    Called by the API client when it detects an expired token. `endpoint` is
+    where to send it (`discover_refresh_endpoint`), discovered here when not given.
+    """
+    if endpoint is None:
+        endpoint = await discover_refresh_endpoint()
+        if endpoint is None:
+            return None
+
     async with aiohttp.ClientSession() as session:
         try:
             async with session.post(
-                token_url,
+                endpoint.token_url,
                 data={
                     "grant_type": "refresh_token",
                     "refresh_token": refresh_token,
-                    "client_id": client_id,
+                    "client_id": endpoint.client_id,
                 },
                 headers={"User-Agent": USER_AGENT},
             ) as resp:
@@ -581,6 +598,22 @@ def _could_not_stop(e: pending_login.PendingLoginError) -> str:
             f"Delete [bold]{escape(pending_login.state_path())}[/bold] and try again."
         )
     return f"{message} Try again in a moment, or check on it with [bold]{STATUS_COMMAND}[/bold]."
+
+
+def _could_not_stop_after_storing(e: pending_login.PendingLoginError) -> str:
+    """`_could_not_stop`, for `auth login` once its sign-in is stored: trying again
+    would mean the browser again, and what keeps the sign-in is not using the
+    other login's link."""
+    message = (
+        "Signed in, and the sign-in is stored. Could not stop the login waiting in the "
+        f"background ({escape(e.description)}): if its link is used, it replaces this sign-in."
+    )
+    if e.lock_unsupported:
+        return (
+            f"{message} File locks don't work where your Pipecat Cloud config is stored. "
+            f"Delete [bold]{escape(pending_login.state_path())}[/bold] to stop it."
+        )
+    return f"{message} Check on it with [bold]{STATUS_COMMAND}[/bold]."
 
 
 def _stop_background_login() -> pending_login.LoginState | None:
@@ -864,11 +897,7 @@ async def login(
         with pending_login.replacing_background_login():
             chosen = _store_sign_in(sign_in)
     except pending_login.PendingLoginError as e:
-        _fail(
-            f"Signed in, and the sign-in is stored. {_could_not_stop(e)}",
-            "state_unavailable",
-            outside={"signed_in": True},
-        )
+        _fail(_could_not_stop_after_storing(e), "state_unavailable", outside={"signed_in": True})
     if sign_in.lookup_error is not None:
         _fail_account_lookup(sign_in.lookup_error, signed_in=True)
 
@@ -1640,6 +1669,40 @@ async def status():
 # ----- Logout -----
 
 
+async def _revoke_session(refresh_token: str, token: str | None) -> bool:
+    """Revoke a browser sign-in's session on the server. The /auth/logout endpoint
+    proxies revocation to Clerk with the client_secret. True once it is revoked;
+    otherwise it says why it couldn't be, when it knows."""
+    with console.status("[dim]Revoking session...[/dim]", spinner="dots"):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{API.construct_api_url('logout_path')}",
+                    json={"refresh_token": refresh_token},
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "User-Agent": USER_AGENT,
+                    },
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status == 503:
+                        console.print(
+                            "[yellow]Warning: Session revocation service is temporarily unavailable. "
+                            "Token will expire within 24 hours.[/yellow]"
+                        )
+                    elif resp.ok:
+                        return True
+                    else:
+                        logger.debug(f"Logout revocation returned {resp.status}")
+        except (TimeoutError, aiohttp.ClientError) as e:
+            logger.debug(f"Logout revocation failed: {describe_exception(e)}")
+            console.print(
+                "[yellow]Warning: Could not reach logout endpoint. "
+                "Token will expire within 24 hours.[/yellow]"
+            )
+    return False
+
+
 @auth_cli.command(
     name="logout",
     help="Logout from Pipecat Cloud. Also stops a login waiting in the background.",
@@ -1666,47 +1729,34 @@ async def logout():
         console.print("Stopped the login waiting in the background.")
 
     refresh_token = config.get("refresh_token")
-    revocation_succeeded = False
+    # Whether each browser sign-in's session was revoked.
+    revoked: list[bool] = []
 
     # If this is an OAuth session, attempt server-side token revocation (PCC-678).
-    # The /auth/logout endpoint proxies revocation to Clerk with the client_secret.
     if refresh_token:
-        with console.status("[dim]Revoking session...[/dim]", spinner="dots"):
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        f"{API.construct_api_url('logout_path')}",
-                        json={"refresh_token": refresh_token},
-                        headers={
-                            "Authorization": f"Bearer {config.get('token')}",
-                            "User-Agent": USER_AGENT,
-                        },
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        if resp.status == 503:
-                            console.print(
-                                "[yellow]Warning: Session revocation service is temporarily unavailable. "
-                                "Token will expire within 24 hours.[/yellow]"
-                            )
-                        elif resp.ok:
-                            revocation_succeeded = True
-                        else:
-                            logger.debug(f"Logout revocation returned {resp.status}")
-            except (TimeoutError, aiohttp.ClientError) as e:
-                logger.debug(f"Logout revocation failed: {describe_exception(e)}")
-                console.print(
-                    "[yellow]Warning: Could not reach logout endpoint. "
-                    "Token will expire within 24 hours.[/yellow]"
-                )
+        revoked.append(await _revoke_session(refresh_token, config.get("token")))
 
+    # A login started in the background during the revocation call is stopped under
+    # the same lock as the removal, and so can't sign this computer back in. One
+    # that finished in that time stored a sign-in, which is removed too, and
+    # revoked as well.
+    late: tuple[str, str | None] | None = None
     with console.status("[dim]Removing credentials...[/dim]", spinner="dots"):
-        # Ordered with a token refresh another command may be storing.
-        with pending_login.credentials_lock():
-            remove_user_config()
+        try:
+            with pending_login.replacing_background_login():
+                reload_user_config()
+                stored_refresh = config.get("refresh_token")
+                if stored_refresh and stored_refresh != refresh_token:
+                    late = (stored_refresh, config.get("token", use_env=False))
+                remove_user_config()
+        except pending_login.PendingLoginError as e:
+            not_stopped = not_stopped or e
+    if late is not None:
+        revoked.append(await _revoke_session(*late))
 
-    if revocation_succeeded:
+    if revoked and all(revoked):
         console.success("Logged out and session revoked.")
-    elif refresh_token:
+    elif revoked:
         console.success(
             "Local credentials removed. Server-side revocation could not be confirmed.\n"
             "[dim]The token will expire automatically within 24 hours.[/dim]"

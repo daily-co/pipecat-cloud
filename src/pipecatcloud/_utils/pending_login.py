@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import site
+import stat
 import subprocess
 import sys
 import threading
@@ -219,8 +220,19 @@ def _remove(path: str) -> None:
 
 
 def _open_lock_file(path: str) -> int:
+    """Open a lock file, made 0600 if it is new. Raises OSError for one that isn't
+    a regular file, or that another user owns (POSIX): in a directory others can
+    write to, they could make it and hold its lock to keep this user waiting. The
+    caller then goes on as where locks don't work, at once."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    return os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or _owned_by_another_user(fd):
+            raise OSError(errno.EPERM, "not a lock file of this user's own")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 # `_try_lock` is False only when another holder has the lock. Any other failure,
@@ -607,11 +619,12 @@ def cancel_pending_login(wait_seconds: float = SUPERSEDE_WAIT_SECONDS) -> LoginS
 # A provider that rotates refresh tokens takes each one once, and may revoke the
 # sign-in when one comes back. So one command at a time refreshes it, and one
 # that waited uses what the one before it stored. This lock has a file of its
-# own: a refresh holds it across its requests, which `state_lock` is never held
-# for, so a background login is never kept waiting on a slow token endpoint.
+# own: a refresh holds it across its token request, which `state_lock` is never
+# held for, so a background login is never kept waiting on a slow token endpoint.
+# Where to send the request is found before the lock is taken.
 
-# The longest a token refresh waits for the token endpoint, and so, but for a
-# moment's file I/O and `credentials_lock`, the longest it holds the lock.
+# The longest a token refresh waits for the token endpoint's answer, and so, but
+# for a moment's file I/O and `credentials_lock`, the longest it holds the lock.
 REFRESH_TIMEOUT_SECONDS = 15.0
 # How long a refresh waits for another command's. Longer than a refresh holds
 # the lock, so it goes ahead without the lock only when the holder is stuck.
@@ -792,27 +805,50 @@ def start_waiter(params: dict, timeout: float = HANDSHAKE_TIMEOUT_SECONDS) -> di
         raise WaiterStartError(
             "state_unavailable", f"Could not record the login ({describe_exception(e)})."
         ) from None
+    process: subprocess.Popen | None = None
     try:
-        return _run_waiter(nonce, params, cwd, timeout)
+        process = _spawn_waiter(cwd)
+        return _handshake(process, nonce, params, timeout)
     except WaiterStartError as e:
         # The CLI says the start failed, so no waiter may go on with it. One the
         # CLI gave up waiting for is recorded as failed instead (`abandon_start`).
         if e.reason != "start_timeout":
             withdraw_start(nonce)
         raise
+    except BaseException:
+        # Ctrl-C, or anything unexpected, part way through: the CLI reports no
+        # link, so no login may go on with one. Its child is stopped, and its start
+        # forgotten for the interpreter a launcher may leave behind.
+        if process is not None:
+            _stop_own_child(process)
+        withdraw_start(nonce)
+        raise
 
 
-def _run_waiter(nonce: str, params: dict, cwd: str, timeout: float) -> dict:
+def _stop_own_child(process: subprocess.Popen) -> None:
+    """Stop a waiter this command started. Our own child, not yet waited for, so
+    its pid can't have been reused by another process."""
+    process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _spawn_waiter(cwd: str) -> subprocess.Popen:
     # -P: don't put the working directory on the module path, so nothing in it can
     # stand in for this package. The waiter runs from the credentials directory.
     command = [sys.executable, "-P", "-m", WAITER_MODULE]
     try:
-        process = _spawn(command, _waiter_environment(), cwd)
+        return _spawn(command, _waiter_environment(), cwd)
     except OSError as e:
         raise WaiterStartError(
             "spawn_failed", f"Could not start the background login ({describe_exception(e)})."
         ) from None
 
+
+def _handshake(process: subprocess.Popen, nonce: str, params: dict, timeout: float) -> dict:
+    """Send the waiter its login and read its answer."""
     assert process.stdin is not None and process.stdout is not None
     try:
         process.stdin.write(json.dumps(params).encode("utf-8"))
@@ -822,12 +858,7 @@ def _run_waiter(nonce: str, params: dict, cwd: str, timeout: float) -> dict:
     line = _read_line(process.stdout, timeout)
 
     if line is None:
-        # Our own child, not yet waited for, so its pid can't have been reused.
-        process.kill()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        _stop_own_child(process)
         # Killing it may not stop the interpreter behind a launcher; this does.
         try:
             abandon_start(nonce)
