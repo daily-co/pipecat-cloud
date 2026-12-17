@@ -98,9 +98,12 @@ class _Login:
         self.timeout_seconds = float(params["timeout_seconds"])
         avoid_port = params.get("avoid_port")
         self.avoid_port = avoid_port if isinstance(avoid_port, int) else None
-        # Chosen by the CLI, so it can give up on this waiter (`abandon_start`).
-        nonce = params.get("nonce")
-        self.nonce = nonce if pending_login.valid_nonce(nonce) else pending_login.new_nonce()
+        # Chosen by the CLI, which recorded the start under it: only that record
+        # lets this waiter begin (`pending_login.begin`).
+        nonce = params["nonce"]
+        if not pending_login.valid_nonce(nonce):
+            raise ValueError("not a nonce")
+        self.nonce = nonce
         # Made here and kept here: never sent to the CLI, written or logged.
         self.verifier = auth._generate_code_verifier()
         self.state = secrets.token_urlsafe(32)
@@ -292,7 +295,7 @@ async def _serve(login: _Login, answer: Answer) -> int:
                 {
                     "ok": False,
                     "reason": "start_abandoned",
-                    "error": "The CLI stopped waiting for this login to start.",
+                    "error": "The login was replaced or stopped before it started.",
                 }
             )
             return 1

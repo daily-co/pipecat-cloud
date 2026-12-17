@@ -15,7 +15,8 @@ exchanges the code and stores the sign-in the way `auth login` does.
 
 What the CLI and the waiter share is here: the state file that says how the login
 is going, the lock that orders every change to it, how to tell whether a waiter is
-still running, and how to start one.
+still running, and how to start one. So is the lock that lets one command at a time
+refresh the stored sign-in.
 
 The state file sits beside the credentials file and is written the same way (0600,
 a temp file renamed into place). It holds status only: never a token, the verifier,
@@ -23,6 +24,7 @@ or anything else that could exchange a code. While the login is pending it holds
 the authorize URL, which carries `state` and the PKCE challenge (see `LoginState`).
 """
 
+import asyncio
 import errno
 import json
 import os
@@ -33,8 +35,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from typing import IO, Literal, TypeGuard
 
@@ -50,8 +52,20 @@ WAITER_MODULE = "pipecatcloud.cli.login_waiter"
 WAITER_PROTOCOL = 1
 
 STATE_VERSION = 1
-LoginStatus = Literal["pending", "succeeded", "failed", "expired"]
-LOGIN_STATUSES: tuple[LoginStatus, ...] = ("pending", "succeeded", "failed", "expired")
+# `starting`: the CLI chose a nonce and is starting the waiter that will carry it.
+# `cancelled`: stopped by a newer sign-in or a logout, where the record couldn't
+# be removed; it reads as no login.
+LoginStatus = Literal["starting", "pending", "succeeded", "failed", "expired", "cancelled"]
+LOGIN_STATUSES: tuple[LoginStatus, ...] = (
+    "starting",
+    "pending",
+    "succeeded",
+    "failed",
+    "expired",
+    "cancelled",
+)
+# A login another sign-in, or signing out, stops.
+UNFINISHED: tuple[LoginStatus, ...] = ("starting", "pending")
 
 # How long a command waits for another to finish changing the state file.
 LOCK_TIMEOUT_SECONDS = 10.0
@@ -367,16 +381,44 @@ def write_state(state: LoginState) -> None:
 
 
 def remove_state() -> None:
-    _remove(state_path())
+    """Remove the state file, if there is one. Raises OSError when it is there and
+    can't be removed: on Windows, while another program (an antivirus scanner,
+    an indexer) has it open."""
+    try:
+        os.remove(state_path())
+    except FileNotFoundError:
+        pass
+
+
+def _forget(state: LoginState | None) -> None:
+    """Forget the recorded login, under `state_lock`. A record that can't be
+    removed is overwritten with a cancelled one, so it can't go on naming a login
+    as pending or starting. Raises OSError when neither can be done."""
+    try:
+        remove_state()
+    except OSError as e:
+        logger.debug(f"Background login state not removed: {describe_exception(e)}")
+        nonce = state.nonce if state is not None else new_nonce()
+        write_state(LoginState(status="cancelled", nonce=nonce, finished_at=time.time()))
+
+
+def record_start(nonce: str) -> None:
+    """Record that the CLI is starting the waiter named `nonce`, before it starts
+    it, replacing any other login: the newest login started wins. Only this record
+    lets the waiter begin (see `begin`). Raises OSError or TimeoutError when the
+    state can't be changed."""
+    with state_lock():
+        write_state(LoginState(status="starting", nonce=nonce, started_at=time.time()))
 
 
 def begin(state: LoginState) -> bool:
-    """Record a waiter's login as pending, replacing any other: the newest login
-    started wins. False when the CLI gave up on this waiter before it got here
-    (see `abandon_start`)."""
+    """Record a waiter's login as pending. Only a waiter the CLI is still starting
+    may: the state must still say `starting` under the waiter's own nonce. False
+    otherwise, when a newer login replaced it, a sign-in or a logout stopped it, or
+    the CLI gave up on it (see `abandon_start`), however long ago."""
     with state_lock():
         current = read_state()
-        if current is not None and current.nonce == state.nonce:
+        if current is None or current.nonce != state.nonce or current.status != "starting":
             return False
         write_state(state)
     return True
@@ -385,19 +427,19 @@ def begin(state: LoginState) -> bool:
 def abandon_start(nonce: str) -> None:
     """Give up on a waiter that didn't answer in time. It may still be running:
     on Windows the process started can be a launcher, and stopping it may not stop
-    the interpreter behind it. So the login is recorded as failed under its nonce,
-    unless a newer one has replaced it. Then the waiter can never record itself as
-    pending, nor stay pending unseen: it stops at its next check."""
+    the interpreter behind it. So the login, if it is still this one, is recorded
+    as failed. Then the waiter can never record itself as pending (`begin`), nor
+    stay pending unseen: it stops at its next check."""
     with state_lock():
         current = read_state()
-        if current is not None and current.nonce != nonce:
+        if current is None or current.nonce != nonce or current.status not in UNFINISHED:
             return
         now = time.time()
         write_state(
             LoginState(
                 status="failed",
                 nonce=nonce,
-                started_at=now,
+                started_at=current.started_at or now,
                 finished_at=now,
                 reason="start_timeout",
                 message=START_TIMEOUT_MESSAGE,
@@ -405,10 +447,22 @@ def abandon_start(nonce: str) -> None:
         )
 
 
+def withdraw_start(nonce: str) -> None:
+    """Forget a login the CLI failed to start, and has said so, if it is still this
+    one: its waiter, should it run on, stops, and `auth status` doesn't report it."""
+    try:
+        with state_lock():
+            current = read_state()
+            if current is not None and current.nonce == nonce and current.status in UNFINISHED:
+                _forget(current)
+    except (OSError, TimeoutError) as e:
+        logger.debug(f"Could not withdraw the failed start: {describe_exception(e)}")
+
+
 @contextmanager
 def credentials_lock() -> Iterator[None]:
     """`state_lock` for a change to the credentials outside a background login: a
-    token refresh, `auth login`'s store, `use-pat`'s, `logout`'s removal.
+    token refresh's store, `auth login`'s, `use-pat`'s, `logout`'s removal.
 
     Only while a background login is recorded: a waiter stores a sign-in only
     after recording its login, so without the state file there is nothing to
@@ -422,6 +476,30 @@ def credentials_lock() -> Iterator[None]:
             logger.debug(f"Changing the credentials without the lock: {describe_exception(e)}")
     with held:
         yield
+
+
+@contextmanager
+def replacing_background_login() -> Iterator[None]:
+    """`credentials_lock` for storing a sign-in that replaces any background
+    login: one started while `auth login` waited for the browser is stopped, under
+    the same lock, before the sign-in is stored. Its link can then no longer
+    replace the sign-in.
+
+    Raises PendingLoginError, after the body, when the background login couldn't
+    be stopped. The sign-in is stored all the same: it is what was asked for, and
+    leaving it unstored would not stop the other login either."""
+    failure: BaseException | None = None
+    held = ExitStack()
+    if os.path.exists(state_path()):
+        try:
+            held.enter_context(state_lock())
+            _forget(read_state())
+        except (OSError, TimeoutError) as e:
+            failure = e
+    with held:
+        yield
+    if failure is not None:
+        raise PendingLoginError(failure)
 
 
 def is_current(nonce: str) -> bool:
@@ -449,15 +527,26 @@ def current_login() -> LoginState | None:
 
     A pending login whose waiter is gone reads as failed, or expired past its
     expiry, and is recorded so; one whose waiter runs on well past its expiry has
-    stopped responding and reads as expired.
+    stopped responding and reads as expired. A login still starting long after
+    the CLI would have given up on it never started, and reads as failed. A
+    cancelled one is no login.
     """
     if not os.path.exists(state_path()):
         return None  # No lock file either, for whoever never logs in this way.
     with state_lock():
         state = read_state()
-        if state is None or state.status != "pending":
-            return state
+        if state is None or state.status == "cancelled":
+            return None
         now = time.time()
+        if state.status == "starting":
+            started_at = state.started_at if state.started_at is not None else now
+            if now <= started_at + HANDSHAKE_TIMEOUT_SECONDS + EXPIRY_GRACE_SECONDS:
+                return state
+            ended = state.finished("failed", "start_timeout", START_TIMEOUT_MESSAGE)
+            write_state(ended)
+            return ended
+        if state.status != "pending":
+            return state
         expires_at = state.expires_at if state.expires_at is not None else now
         if waiter_running(state.nonce):
             if now <= expires_at + EXPIRY_GRACE_SECONDS:
@@ -485,15 +574,16 @@ class PendingLoginError(Exception):
 
 
 def cancel_pending_login(wait_seconds: float = SUPERSEDE_WAIT_SECONDS) -> LoginState | None:
-    """Stop the background login if one is waiting, and forget how the last one
-    ended: a new sign-in, or signing out, replaces it. Returns the login stopped,
-    whose port the next sign-in tries last. Raises PendingLoginError when the state
-    can't be changed, so no caller reports a login stopped that wasn't.
+    """Stop the background login if one is waiting or starting, and forget how the
+    last one ended: a new sign-in, or signing out, replaces it. Returns the login
+    stopped, whose port the next sign-in tries last. Raises PendingLoginError when
+    the state can't be changed, so no caller reports a login stopped that wasn't.
 
     Nothing is signalled or killed, so no process that was given a reused pid can
     be hit. The waiter checks the state file several times a second and stops once
-    the file no longer names it. One that doesn't stop in time can still never
-    store its sign-in: it stores only while the file names it, under the lock.
+    the file no longer names it as pending. One that doesn't stop in time can
+    still never store its sign-in: it stores only while the file names it, under
+    the lock.
     """
     if not os.path.exists(state_path()):
         # A login that starts as this returns is simply the newer one.
@@ -501,15 +591,73 @@ def cancel_pending_login(wait_seconds: float = SUPERSEDE_WAIT_SECONDS) -> LoginS
     try:
         with state_lock():
             state = read_state()
-            remove_state()
+            _forget(state)
     except (OSError, TimeoutError) as e:
         raise PendingLoginError(e) from None
-    if state is None or state.status != "pending":
+    if state is None or state.status not in UNFINISHED:
         return None
     deadline = time.monotonic() + wait_seconds
     while waiter_running(state.nonce) and time.monotonic() < deadline:
         time.sleep(0.05)
     return state
+
+
+# ---- Refreshing the stored sign-in
+#
+# A provider that rotates refresh tokens takes each one once, and may revoke the
+# sign-in when one comes back. So one command at a time refreshes it, and one
+# that waited uses what the one before it stored. This lock has a file of its
+# own: a refresh holds it across its requests, which `state_lock` is never held
+# for, so a background login is never kept waiting on a slow token endpoint.
+
+# The longest a token refresh waits for the token endpoint, and so, but for a
+# moment's file I/O and `credentials_lock`, the longest it holds the lock.
+REFRESH_TIMEOUT_SECONDS = 15.0
+# How long a refresh waits for another command's. Longer than a refresh holds
+# the lock, so it goes ahead without the lock only when the holder is stuck.
+REFRESH_LOCK_WAIT_SECONDS = REFRESH_TIMEOUT_SECONDS + LOCK_TIMEOUT_SECONDS + 5.0
+
+
+def _refresh_lock_path() -> str:
+    return f"{_base_path()}.refresh.lock"
+
+
+@asynccontextmanager
+async def refresh_lock() -> AsyncIterator[bool]:
+    """Hold the lock that lets one command at a time refresh the stored sign-in,
+    and give whether it is held. Not reentrant: never nest it, nor take it holding
+    `state_lock`, which a refresh takes inside it (`credentials_lock`).
+
+    Where file locks don't work (some network home directories), or the lock
+    file can't be opened, the refresh goes ahead without it at once, as it always
+    has: waiting would not make the lock work. It also goes ahead without it once
+    another holder has kept it for REFRESH_LOCK_WAIT_SECONDS."""
+    try:
+        fd: int | None = _open_lock_file(_refresh_lock_path())
+    except OSError as e:
+        logger.debug(f"Refreshing the sign-in without the lock: {describe_exception(e)}")
+        fd = None
+    if fd is None:
+        yield False
+        return
+    held = False
+    try:
+        try:
+            deadline = time.monotonic() + REFRESH_LOCK_WAIT_SECONDS
+            while not (held := _try_lock(fd)):
+                if time.monotonic() >= deadline:
+                    logger.debug("Another command held the refresh lock too long; going ahead")
+                    break
+                await asyncio.sleep(0.02)
+        except OSError as e:
+            logger.debug(f"Refreshing the sign-in without the lock: {describe_exception(e)}")
+        try:
+            yield held
+        finally:
+            if held:
+                _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 # ---- Starting a waiter
@@ -528,7 +676,8 @@ class WaiterStartError(Exception):
 # source checkout. Indirection for the tests, which watch what it is given.
 _popen = subprocess.Popen
 
-_DETACHED_PROCESS = 0x00000008
+# Windows process creation flags, by value: the tests check them on any platform.
+_CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
@@ -570,8 +719,17 @@ def _waiter_environment() -> dict[str, str]:
 
 def _spawn(command: list[str], env: dict[str, str], cwd: str) -> subprocess.Popen:
     """Start the waiter detached from this terminal: no Ctrl-C or hang-up reaches
-    it, and it outlives this command. Its stderr goes nowhere from the start; its
-    stdin and stdout only until it has answered."""
+    it, and it outlives this command and the terminal. Its stderr goes nowhere
+    from the start; its stdin and stdout only until it has answered.
+
+    On Windows it gets a console of its own that has no window (CREATE_NO_WINDOW),
+    not none at all (DETACHED_PROCESS). In a virtualenv or a `uv tool` install,
+    `sys.executable` is a launcher that starts the interpreter as its own child.
+    A launcher started without a console starts that child with a console of the
+    child's own, in a window that stays open while the login waits; one started
+    with a windowless console passes that console on. A console of its own also
+    keeps the waiter out of the terminal's, whose closing ends what is attached
+    to it. The pipes are handed over as standard handles either way."""
     common = {
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
@@ -581,7 +739,8 @@ def _spawn(command: list[str], env: dict[str, str], cwd: str) -> subprocess.Pope
         "close_fds": True,
     }
     if sys.platform == "win32":
-        flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
+        # Not with DETACHED_PROCESS, which would make Windows ignore CREATE_NO_WINDOW.
+        flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
         try:
             # Out of the job this console runs in, which may end its processes
             # when it closes.
@@ -608,8 +767,10 @@ def start_waiter(params: dict, timeout: float = HANDSHAKE_TIMEOUT_SECONDS) -> di
     ID and scopes, how long to wait) and return its answer: the authorize URL, the
     port and the login's times. By then the login is recorded as pending.
 
-    The CLI chooses the waiter's nonce, which is no secret, so that it can still
-    stop a waiter that doesn't answer in time (`abandon_start`)."""
+    The CLI chooses the waiter's nonce, which is no secret, and records the start
+    under it before the waiter runs (`record_start`). The waiter may begin only on
+    that record, so the CLI can still stop a waiter that doesn't answer in time
+    (`abandon_start`), and of two logins started at once the later one wins."""
     if getattr(sys, "frozen", False) or not sys.executable:
         raise WaiterStartError(
             "unsupported", "This installation can't start a process in the background."
@@ -624,6 +785,24 @@ def start_waiter(params: dict, timeout: float = HANDSHAKE_TIMEOUT_SECONDS) -> di
             "state_unavailable",
             f"Could not create the directory for the login's state ({describe_exception(e)}).",
         ) from None
+    # Before the waiter runs: only this record lets it begin.
+    try:
+        record_start(nonce)
+    except (OSError, TimeoutError) as e:
+        raise WaiterStartError(
+            "state_unavailable", f"Could not record the login ({describe_exception(e)})."
+        ) from None
+    try:
+        return _run_waiter(nonce, params, cwd, timeout)
+    except WaiterStartError as e:
+        # The CLI says the start failed, so no waiter may go on with it. One the
+        # CLI gave up waiting for is recorded as failed instead (`abandon_start`).
+        if e.reason != "start_timeout":
+            withdraw_start(nonce)
+        raise
+
+
+def _run_waiter(nonce: str, params: dict, cwd: str, timeout: float) -> dict:
     # -P: don't put the working directory on the module path, so nothing in it can
     # stand in for this package. The waiter runs from the credentials directory.
     command = [sys.executable, "-P", "-m", WAITER_MODULE]

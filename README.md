@@ -57,7 +57,7 @@ Don't share the sign-in link. Whoever finishes signing in with it signs this com
 
 `pipecat cloud auth status` then says what is left:
 
-- whether a login is waiting (with its link), succeeded, failed (and why) or expired;
+- whether a login is still starting, waiting (with its link), succeeded, failed (and why) or expired;
 - whether you are signed in, and whether with a browser sign-in or a Personal Access Token. A token in `PIPECAT_TOKEN` is used ahead of a stored sign-in, and the status says when one is set;
 - your organization, or that the account has none yet;
 - whether billing is set up (a card on file or an active trial), and the billing page's link;

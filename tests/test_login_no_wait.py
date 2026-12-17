@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,6 +53,7 @@ from pipecatcloud._utils import pending_login
 from pipecatcloud._utils.console_utils import console
 from pipecatcloud._utils.onboarding_utils import OrganizationRef
 from pipecatcloud._utils.pending_login import LoginState, WaiterLiveness
+from pipecatcloud.api import _API
 from pipecatcloud.cli import login_waiter
 from pipecatcloud.cli.api import API
 from pipecatcloud.cli.commands import auth
@@ -80,6 +81,9 @@ NOT_READY = {
     "billingUrl": None,
 }
 POSIX = os.name != "nt"
+# Windows process creation flags.
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
 
 
 def billing_path(org: str) -> str:
@@ -159,6 +163,14 @@ class FakeServer:
         self.on_exchange = None
         self.access_token = "browser-token"
         self._codes = 0
+        # Refreshing: the refresh token the provider takes now, each one sent,
+        # whether it hands out a new one each time, and how long it takes.
+        self.live_refresh: str | None = "a-refresh"
+        self.refreshes: list[str | None] = []
+        self.rotate = True
+        self.refresh_seconds = 0.0
+        self._refreshed = 0
+        self._refresh_lock = threading.Lock()
 
     def route(self, method: str, path: str, *answers) -> None:
         """Answer the route with each answer in turn, the last for good."""
@@ -177,6 +189,8 @@ class FakeServer:
         def field(key):
             return (form.get(key) or [None])[0]
 
+        if field("grant_type") == "refresh_token":
+            return self.refresh(field("refresh_token"), field("client_id"))
         verifier = field("code_verifier")
         if verifier:
             self.verifiers.append(verifier)
@@ -199,6 +213,27 @@ class FakeServer:
             "expires_in": 3600,
             "token_type": "Bearer",
         }
+
+    def refresh(self, refresh_token: str | None, client_id: str | None) -> tuple[int, dict]:
+        """A provider that may rotate refresh tokens: each is taken once, and one
+        sent again revokes the sign-in."""
+        with self._refresh_lock:
+            self.refreshes.append(refresh_token)
+            if client_id != CLIENT_ID or not refresh_token or refresh_token != self.live_refresh:
+                self.live_refresh = None
+                answer: tuple[int, dict] = (400, {"error": "invalid_grant"})
+            else:
+                self._refreshed += 1
+                tokens = {
+                    "access_token": f"a-refreshed-{self._refreshed}",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+                if self.rotate:
+                    self.live_refresh = tokens["refresh_token"] = f"a-refresh-{self._refreshed}"
+                answer = (200, tokens)
+        time.sleep(self.refresh_seconds)
+        return answer
 
     @property
     def discovery(self) -> dict:
@@ -819,7 +854,12 @@ class TestStartingTheBackgroundLogin:
         posix, windows = calls
         assert posix["start_new_session"] is True
         assert "creationflags" not in posix
-        assert windows["creationflags"] == 0x00000008 | 0x00000200 | 0x01000000
+        # A console without a window, its own process group, out of the terminal's job.
+        assert windows["creationflags"] == CREATE_NO_WINDOW | 0x00000200 | 0x01000000
+        # Not DETACHED_PROCESS: a launcher started with no console starts the
+        # interpreter in a console window of its own (and Windows ignores
+        # CREATE_NO_WINDOW beside it).
+        assert not windows["creationflags"] & DETACHED_PROCESS
         assert "start_new_session" not in windows
         for kwargs in calls:
             assert kwargs["stdin"] == subprocess.PIPE
@@ -839,7 +879,7 @@ class TestStartingTheBackgroundLogin:
         monkeypatch.setattr(sys, "platform", "win32")
 
         assert pending_login._spawn(["python"], {}, ".") == "process"
-        assert calls == [0x00000008 | 0x00000200 | 0x01000000, 0x00000008 | 0x00000200]
+        assert calls == [CREATE_NO_WINDOW | 0x00000200 | 0x01000000, CREATE_NO_WINDOW | 0x00000200]
 
     def test_its_environment_finds_this_package_without_shadowing_the_standard_library(
         self, monkeypatch
@@ -978,10 +1018,14 @@ def waiter_params(fake: FakeServer, timeout: float = 60) -> dict:
         "client_id": CLIENT_ID,
         "scopes": SCOPES,
         "timeout_seconds": timeout,
+        "nonce": pending_login.new_nonce(),
     }
 
 
-async def start_waiter_here(params: dict) -> tuple[asyncio.Task, dict]:
+async def start_waiter_here(params: dict, record_start: bool = True) -> tuple[asyncio.Task, dict]:
+    """Run a waiter in this process, recording its start first as the CLI does."""
+    if record_start:
+        pending_login.record_start(params["nonce"])
     answered: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def answer(message: dict) -> None:
@@ -1216,7 +1260,7 @@ class TestHowABackgroundLoginEnds:
         _, answer = await start_waiter_here({**waiter_params(fake), "protocol": 99})
 
         assert (answer["ok"], answer["reason"]) == (False, "protocol_mismatch")
-        assert state_text() is None
+        assert (state_json() or {})["status"] == "starting"  # The CLI's, untouched.
 
     @pytest.mark.asyncio
     async def test_no_free_port_is_answered(self, fake, config_file):
@@ -1225,13 +1269,16 @@ class TestHowABackgroundLoginEnds:
             assert await asyncio.wait_for(task, 10) == 1
 
         assert (answer["ok"], answer["reason"]) == (False, "no_port")
-        assert state_text() is None
+        assert (state_json() or {})["status"] == "starting"  # The CLI's, untouched.
 
     @pytest.mark.asyncio
     async def test_a_waiter_the_cli_gave_up_on_never_waits(self, fake, config_file):
+        pending_login.record_start(NONCE)
         pending_login.abandon_start(NONCE)
 
-        task, answer = await start_waiter_here({**waiter_params(fake), "nonce": NONCE})
+        task, answer = await start_waiter_here(
+            {**waiter_params(fake), "nonce": NONCE}, record_start=False
+        )
 
         assert await asyncio.wait_for(task, 10) == 1
         assert (answer["ok"], answer["reason"]) == (False, "start_abandoned")
@@ -1407,6 +1454,7 @@ def record(state: LoginState) -> None:
 
 
 NONCE = "0123456789abcdef0123456789abcdef"
+OTHER_NONCE = "fedcba9876543210fedcba9876543210"
 
 
 def a_login(status: str = "pending", **fields) -> LoginState:
@@ -2081,7 +2129,7 @@ class TestWhereFileLocksDontWork:
         return request.param
 
     @pytest.mark.asyncio
-    async def test_without_a_recorded_login_a_refresh_takes_no_lock(
+    async def test_without_a_recorded_login_a_refresh_isnt_held_up(
         self, fake, config_file, monkeypatch, locks
     ):
         write_config(config_file, ACCOUNT_A, monkeypatch)
@@ -2098,7 +2146,8 @@ class TestWhereFileLocksDontWork:
         assert time.monotonic() - started < 2
         assert token == "a-refreshed"
         assert stored(config_file)["token"] == "a-refreshed"
-        assert lock_files(config_file) == []
+        # Only the refresh's own lock: no background login's.
+        assert lock_files(config_file) == ["pipecatcloud.refresh.lock"]
 
     def test_without_a_recorded_login_a_blocking_login_takes_no_lock(
         self, fake, config_file, monkeypatch, locks
@@ -2218,7 +2267,8 @@ class TestWhereFileLocksDontWork:
         assert error["reason"] == "state_unavailable"
         assert "Could not record the login" in error["error"]
         assert "run pipecat cloud auth login without --no-wait" in error["error"]
-        assert waiters.wait_for_exit() == 1
+        # The start can't be recorded, so no waiter is started.
+        assert waiters.started == []
         assert state_text_unlocked() is None
 
     def test_logout_names_the_file_to_delete_when_locks_dont_work(
@@ -2268,3 +2318,442 @@ class TestAStateFileAnotherUserOwns:
         with pending_login.state_lock():
             assert pending_login.read_state() is None
         assert status_json()["login"]["status"] == "none"
+
+
+# ---- A record a cancel can't remove
+
+
+@pytest.fixture
+def state_file_held_open(monkeypatch):
+    """The state file can't be removed, as on Windows while another program (an
+    antivirus scanner, an indexer) has it open."""
+    real_remove = os.remove
+
+    def remove(path, *args, **kwargs):
+        if os.path.abspath(path) == pending_login.state_path():
+            raise PermissionError(13, "The process cannot access the file")
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", remove)
+
+
+class TestARecordACancelCantRemove:
+    def test_it_is_overwritten_as_cancelled(self, fake, config_file, state_file_held_open):
+        record(a_login())
+
+        stopped = pending_login.cancel_pending_login(wait_seconds=0)
+
+        assert stopped is not None and stopped.nonce == NONCE
+        assert (state_json() or {})["status"] == "cancelled"
+        # Its waiter can no longer store a sign-in, record how it ended, or begin.
+        with pending_login.owned_by(NONCE) as current:
+            assert current is None
+        assert pending_login.is_current(NONCE) is False
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+        assert status_json()["login"]["status"] == "none"
+
+    @pytest.mark.asyncio
+    async def test_its_waiter_stops_and_its_link_signs_no_one_in(
+        self, fake, config_file, callback_ports, state_file_held_open
+    ):
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        task, answer = await start_waiter_here(waiter_params(fake))
+
+        pending_login.cancel_pending_login(wait_seconds=0)
+
+        assert await asyncio.wait_for(task, 5) == 0
+        assert port_is_free(answer["port"])
+        assert config_file.read_text() == ""
+        assert fake.verifiers == []
+
+    def test_one_it_cant_change_at_all_is_not_reported_stopped(
+        self, fake, config_file, state_file_held_open, monkeypatch
+    ):
+        record(a_login())
+        write_config(config_file, 'token = "old-token"\n', monkeypatch)
+
+        def replace(_src, _dst):
+            raise PermissionError(13, "The process cannot access the file")
+
+        monkeypatch.setattr(os, "replace", replace)
+        monkeypatch.setattr(cli_config, "REPLACE_RETRY_SECONDS", 0)
+
+        with pytest.raises(pending_login.PendingLoginError):
+            pending_login.cancel_pending_login(wait_seconds=0)
+        result = invoke("logout", output="plain")
+
+        assert result.exit_code == 1
+        assert "Could not stop the login waiting in the background" in result.output
+        assert "Stopped the login" not in result.output
+        assert not config_file.exists()
+
+
+# ---- A waiter the CLI gave up on, and logins started at once
+
+
+@pytest.fixture
+def given_up(config_file):
+    """The CLI gave up waiting for the waiter named NONCE to start. On Windows the
+    interpreter behind a launcher can outlive the CLI's kill, and get on with it."""
+    pending_login.record_start(NONCE)
+    pending_login.abandon_start(NONCE)
+
+
+class TestAWaiterTheCliGaveUpOn:
+    def test_never_begins_after_another_sign_in_or_a_logout(self, fake, given_up):
+        # `auth login`, `use-pat`, `logout` and a new `--no-wait` all cancel first.
+        pending_login.cancel_pending_login(wait_seconds=0)
+
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+        assert state_text() is None
+
+    def test_never_replaces_a_newer_background_login(self, fake, given_up):
+        pending_login.cancel_pending_login(wait_seconds=0)
+        pending_login.record_start(OTHER_NONCE)
+        assert pending_login.begin(a_login(nonce=OTHER_NONCE)) is True
+
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+        recorded = state_json() or {}
+        assert (recorded["nonce"], recorded["status"]) == (OTHER_NONCE, "pending")
+
+    @pytest.mark.asyncio
+    async def test_a_late_waiter_answers_that_it_was_stopped(self, fake, callback_ports, given_up):
+        pending_login.cancel_pending_login(wait_seconds=0)
+
+        task, answer = await start_waiter_here(
+            {**waiter_params(fake), "nonce": NONCE}, record_start=False
+        )
+
+        assert await asyncio.wait_for(task, 10) == 1
+        assert (answer["ok"], answer["reason"]) == (False, "start_abandoned")
+        assert state_text() is None
+        assert all(port_is_free(port) for port in auth.CALLBACK_PORTS)
+
+    @pytest.mark.asyncio
+    async def test_a_waiter_without_the_clis_nonce_never_starts(self, fake, config_file):
+        params = waiter_params(fake)
+        del params["nonce"]
+
+        _, answer = await start_waiter_here(params, record_start=False)
+
+        assert (answer["ok"], answer["reason"]) == (False, "bad_request")
+        assert state_text() is None
+
+
+class TestTwoLoginsStartedAtOnce:
+    def test_the_later_start_wins_whichever_waiter_gets_there_first(self, config_file):
+        pending_login.record_start(NONCE)
+        pending_login.record_start(OTHER_NONCE)
+
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+        assert pending_login.begin(a_login(nonce=OTHER_NONCE)) is True
+        assert (state_json() or {})["nonce"] == OTHER_NONCE
+
+    def test_logout_stops_a_login_still_starting(self, fake, config_file):
+        pending_login.record_start(NONCE)
+
+        result = invoke("logout", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert "Stopped the login waiting in the background" in result.output
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+
+
+class TestALoginStillStarting:
+    def test_reads_as_starting(self, fake, config_file):
+        pending_login.record_start(NONCE)
+
+        report = status_json()
+
+        assert report["login"]["status"] == "starting"
+        assert report["login"]["url"] is None
+        assert report["login"]["started_at"].endswith("Z")
+        assert report["next_command"] is None
+
+    def test_says_so(self, fake, config_file):
+        pending_login.record_start(NONCE)
+
+        result = invoke("status", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert "Login: starting in the background." in result.output
+        assert "check again in a moment" in result.output
+
+    def test_long_after_the_cli_would_have_given_up_it_reads_failed(self, fake, config_file):
+        record(LoginState(status="starting", nonce=NONCE, started_at=time.time() - 3600))
+
+        report = status_json()
+
+        assert (report["login"]["status"], report["login"]["reason"]) == (
+            "failed",
+            "start_timeout",
+        )
+        assert (state_json() or {})["status"] == "failed"
+        assert pending_login.begin(a_login(nonce=NONCE)) is False
+
+
+# ---- A blocking login that finishes while a background one waits
+
+
+BLOCKING_TOKENS = {
+    "access_token": "blocking-token",
+    "refresh_token": "blocking-refresh",
+    "expires_in": 3600,
+}
+
+
+class TestABlockingLoginThatFinishes:
+    """`auth login` is open in the browser when an agent runs `login --no-wait`."""
+
+    def test_stops_the_background_login_started_meanwhile(
+        self, fake, config_file, waiters, monkeypatch
+    ):
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        background: dict = {}
+
+        async def sign_in():
+            # The developer is in the browser when the background login starts.
+            background.update(pending_login.start_waiter(waiter_params(fake)))
+            return dict(BLOCKING_TOKENS)
+
+        monkeypatch.setattr(auth, "_sign_in", sign_in)
+
+        result = invoke("login")
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file)["token"] == "blocking-token"
+        report = status_json()
+        assert report["login"]["status"] == "none"
+        assert report["signed_in"] is True
+        assert waiters.wait_for_exit() == 0
+        # Its link reaches nothing, so it can't replace the sign-in.
+        with pytest.raises(urllib.error.URLError):
+            browser_opens(fake.authorize(background["url"]))
+        assert fake.verifiers == []
+        assert stored(config_file)["token"] == "blocking-token"
+
+    def test_one_it_cant_stop_is_reported_once_the_sign_in_is_stored(
+        self, fake, config_file, monkeypatch
+    ):
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        monkeypatch.setattr(pending_login, "LOCK_TIMEOUT_SECONDS", 0.2)
+        with ExitStack() as held:
+
+            async def sign_in():
+                record(a_login())
+                # Something holds the state's lock for longer than the CLI waits.
+                held.enter_context(pending_login.state_lock())
+                return dict(BLOCKING_TOKENS)
+
+            monkeypatch.setattr(auth, "_sign_in", sign_in)
+
+            result = invoke("login")
+
+        assert result.exit_code == 1
+        payload = jsonlib.loads(result.stdout)
+        assert payload["signed_in"] is True
+        assert payload["error"]["reason"] == "state_unavailable"
+        assert "Signed in, and the sign-in is stored." in payload["error"]["error"]
+        assert "Could not stop the login waiting in the background" in payload["error"]["error"]
+        assert stored(config_file)["token"] == "blocking-token"
+
+
+# ---- Windows: the waiter runs without a console window
+
+
+@pytest.mark.skipif(POSIX, reason="Windows consoles")
+class TestTheWaiterOnWindows:
+    def test_it_has_no_visible_window_and_reads_its_pipe(self, tmp_path):
+        """`sys.executable` is a launcher in a virtualenv or a `uv tool` install;
+        what runs here is the interpreter, its child, as the waiter's would be."""
+        code = (
+            "import ctypes, sys\n"
+            "sent = sys.stdin.read()\n"
+            "window = ctypes.windll.kernel32.GetConsoleWindow()\n"
+            "shown = bool(window) and bool(ctypes.windll.user32.IsWindowVisible(window))\n"
+            "print(sent, 'shown' if shown else 'hidden', flush=True)\n"
+        )
+        process = pending_login._spawn(
+            [sys.executable, "-c", code], dict(os.environ), str(tmp_path)
+        )
+        try:
+            out, _ = process.communicate(b"params", timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+        assert out.split() == [b"params", b"hidden"]
+
+
+# ---- Commands that refresh the stored sign-in at the same moment
+
+
+_REFRESH_IN_A_PROCESS = """
+import asyncio
+import json
+import sys
+from unittest.mock import AsyncMock
+
+from pipecatcloud.cli.commands import auth
+
+auth._fetch_oidc_discovery = AsyncMock(return_value=json.loads(sys.argv[1]))
+
+from pipecatcloud.api import _API
+
+print(asyncio.run(_API("a-token", is_cli=True)._refresh_oauth_token()))
+"""
+
+
+def refresh_lock_path() -> str:
+    return f"{pending_login._base_path()}.refresh.lock"
+
+
+class TestCommandsRefreshingAtOnce:
+    """The stored sign-in expired, and two commands find it so at once, as a coding
+    agent running commands side by side does. The provider takes each refresh token
+    once: the second to send it would have the sign-in revoked."""
+
+    @pytest.fixture
+    def account_a(self, config_file, monkeypatch):
+        write_config(config_file, ACCOUNT_A, monkeypatch)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rotate", [True, False], ids=["rotating", "reused"])
+    async def test_the_refresh_token_is_sent_once(self, fake, config_file, account_a, rotate):
+        fake.rotate = rotate
+        fake.refresh_seconds = 0.3
+
+        tokens = await asyncio.gather(
+            _API("a-token", is_cli=True)._refresh_oauth_token(),
+            _API("a-token", is_cli=True)._refresh_oauth_token(),
+        )
+
+        assert fake.refreshes == ["a-refresh"]
+        assert tokens == ["a-refreshed-1", "a-refreshed-1"]
+        saved = stored(config_file)
+        assert saved["token"] == "a-refreshed-1"
+        # What is stored is what the provider takes: the sign-in still works.
+        assert saved["refresh_token"] == fake.live_refresh
+        assert fake.live_refresh == ("a-refresh-1" if rotate else "a-refresh")
+        if POSIX:
+            assert stat.S_IMODE(os.stat(refresh_lock_path()).st_mode) == 0o600
+
+    def test_by_two_processes(self, fake, config_file, account_a, tmp_path):
+        fake.refresh_seconds = 1.0
+        script = tmp_path / "refresh.py"
+        script.write_text(_REFRESH_IN_A_PROCESS)
+        env = {**os.environ, "PIPECAT_CONFIG_PATH": str(config_file), "PYTHONPATH": SRC}
+
+        processes = [
+            subprocess.Popen(
+                [sys.executable, str(script), jsonlib.dumps(fake.discovery)],
+                env=env,
+                cwd=str(tmp_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            for _ in range(2)
+        ]
+        outputs = [process.communicate(timeout=60) for process in processes]
+
+        for process, (_, err) in zip(processes, outputs, strict=True):
+            assert process.returncode == 0, err.decode()
+        assert [out.decode().strip() for out, _ in outputs] == ["a-refreshed-1"] * 2
+        assert fake.refreshes == ["a-refresh"]
+        assert stored(config_file)["refresh_token"] == fake.live_refresh == "a-refresh-1"
+
+    @pytest.mark.asyncio
+    async def test_where_locks_dont_work_neither_is_held_up(
+        self, fake, config_file, account_a, monkeypatch
+    ):
+        break_file_locks(monkeypatch)
+        fake.rotate = False
+        fake.refresh_seconds = 0.2
+
+        started = time.monotonic()
+        tokens = await asyncio.gather(
+            _API("a-token", is_cli=True)._refresh_oauth_token(),
+            _API("a-token", is_cli=True)._refresh_oauth_token(),
+        )
+
+        assert time.monotonic() - started < 2
+        # Unordered, as before the lock: each refreshes.
+        assert sorted(tokens) == ["a-refreshed-1", "a-refreshed-2"]  # type: ignore[type-var]
+        assert len(fake.refreshes) == 2
+
+    @pytest.mark.skipif(not POSIX, reason="O_NOFOLLOW")
+    @pytest.mark.asyncio
+    async def test_a_lock_file_it_cant_open_doesnt_hold_it_up(
+        self, fake, config_file, account_a, tmp_path
+    ):
+        target = tmp_path / "created-through-the-link"
+        os.symlink(target, refresh_lock_path())
+
+        started = time.monotonic()
+        token = await _API("a-token", is_cli=True)._refresh_oauth_token()
+
+        assert time.monotonic() - started < 2
+        assert token == stored(config_file)["token"] == "a-refreshed-1"
+        assert not target.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_token_endpoint_that_hangs_holds_the_lock_only_so_long(
+        self, fake, config_file, account_a, monkeypatch
+    ):
+        monkeypatch.setattr(pending_login, "REFRESH_TIMEOUT_SECONDS", 0.3)
+
+        async def hangs(_refresh_token):
+            await asyncio.sleep(3600)
+
+        monkeypatch.setattr(auth, "refresh_access_token", hangs)
+
+        token = await asyncio.wait_for(_API("a-token", is_cli=True)._refresh_oauth_token(), 5)
+
+        assert token is None
+        assert stored(config_file)["token"] == "a-token"
+        # It let go: the next command takes the lock at once.
+        fd = pending_login._open_lock_file(refresh_lock_path())
+        try:
+            assert pending_login._try_lock(fd) is True
+            pending_login._unlock(fd)
+        finally:
+            os.close(fd)
+
+    @pytest.mark.asyncio
+    async def test_a_holder_that_never_lets_go_holds_it_up_only_so_long(
+        self, fake, config_file, account_a, monkeypatch
+    ):
+        monkeypatch.setattr(pending_login, "REFRESH_LOCK_WAIT_SECONDS", 0.3)
+        fd = pending_login._open_lock_file(refresh_lock_path())
+        assert pending_login._try_lock(fd) is True
+        try:
+            started = time.monotonic()
+            token = await asyncio.wait_for(_API("a-token", is_cli=True)._refresh_oauth_token(), 5)
+            assert time.monotonic() - started < 2
+        finally:
+            pending_login._unlock(fd)
+            os.close(fd)
+
+        assert token == stored(config_file)["token"] == "a-refreshed-1"
+
+    @pytest.mark.asyncio
+    async def test_a_sign_in_stored_while_it_waited_is_used_as_it_is(
+        self, fake, config_file, account_a
+    ):
+        """`use-pat` stored a Personal Access Token while another command refreshed:
+        the sign-in this command would refresh is gone, and its expiry with it."""
+        fd = pending_login._open_lock_file(refresh_lock_path())
+        assert pending_login._try_lock(fd) is True
+        try:
+            refreshing = asyncio.create_task(_API("a-token", is_cli=True)._refresh_oauth_token())
+            await asyncio.sleep(0.2)  # It waits for the lock.
+            cli_config.update_user_config(
+                token="pcc_pat_0123456789abcdef", refresh_token="", token_expires_at=0
+            )
+        finally:
+            pending_login._unlock(fd)
+            os.close(fd)
+
+        assert await asyncio.wait_for(refreshing, 5) == "pcc_pat_0123456789abcdef"
+        assert fake.refreshes == []
+        assert stored(config_file)["token"] == "pcc_pat_0123456789abcdef"

@@ -857,9 +857,18 @@ async def login(
     # its sign-in too, to set one up with.
     with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
         sign_in = await _read_new_sign_in(tokens)
-    # Ordered with a token refresh another command may be making.
-    with pending_login.credentials_lock():
-        chosen = _store_sign_in(sign_in)
+    # A login started in the background while the browser was open would replace
+    # this sign-in if its link were used: it is stopped first, under the lock that
+    # orders the store with it and with a token refresh another command may make.
+    try:
+        with pending_login.replacing_background_login():
+            chosen = _store_sign_in(sign_in)
+    except pending_login.PendingLoginError as e:
+        _fail(
+            f"Signed in, and the sign-in is stored. {_could_not_stop(e)}",
+            "state_unavailable",
+            outside={"signed_in": True},
+        )
     if sign_in.lookup_error is not None:
         _fail_account_lookup(sign_in.lookup_error, signed_in=True)
 
@@ -1439,7 +1448,7 @@ async def _read_auth_status() -> _AuthStatus:
     # The CLI's client refreshes an expired sign-in first. While a login waits,
     # the stored token is read as it is: a refresh could land after the waiter
     # stores the new sign-in, and put the old account's token back.
-    pending = login is not None and login.status == "pending"
+    pending = login is not None and login.status in pending_login.UNFINISHED
     client = _API(token) if pending else API
     if token and pending and API._is_token_expired():
         signed_in = None
@@ -1479,8 +1488,8 @@ async def _read_auth_status() -> _AuthStatus:
         billing_url = billing_link(organization.name, billing, config.get("dashboard_host"))
 
     next_command = None
-    if login is not None and login.status == "pending":
-        pass  # The browser is the next step; `login.url` is where.
+    if login is not None and login.status in pending_login.UNFINISHED:
+        pass  # The browser is the next step; `login.url` is where, once it waits.
     elif signed_in is False:
         # A token from the environment is used whatever a login stores.
         if token_source != "environment":
@@ -1514,6 +1523,8 @@ def _render_auth_status(report: _AuthStatus) -> None:
                 "Open this link to sign in, or sign up for a new account:"
             )
             console.print(login.url or "", markup=False, highlight=False, soft_wrap=True)
+        elif login.status == "starting":
+            console.print("[bold]Login:[/bold] starting in the background.")
         elif login.status == "succeeded":
             when = f" at {_clock(login.finished_at)}" if login.finished_at else ""
             console.print(f"[bold]Login:[/bold] succeeded{when}.")
@@ -1550,6 +1561,10 @@ def _render_auth_status(report: _AuthStatus) -> None:
         console.print(
             "\n[bold]Next:[/bold] finish the sign-in in the browser, then check again with "
             f"[bold]{STATUS_COMMAND}[/bold]."
+        )
+    elif login is not None and login.status == "starting":
+        console.print(
+            f"\n[bold]Next:[/bold] check again in a moment with [bold]{STATUS_COMMAND}[/bold]."
         )
     elif report.next_command:
         console.print(f"\n[bold]Next:[/bold] [bold]{report.next_command}[/bold]")
