@@ -602,6 +602,38 @@ def _org_label(org: OrganizationRef) -> str:
     return f"[bold]{org.name}[/bold]"
 
 
+def _store_active_org(org: OrganizationRef) -> bool:
+    """Store the organization as the active one, and say whether it was.
+
+    Only for the sign-in stored in the credentials file. A token given as
+    PIPECAT_TOKEN can belong to another account than the file's, and its
+    organization stored there would later be sent with the file's token, which
+    the API refuses.
+    """
+    if not API.uses_stored_sign_in():
+        return False
+    update_user_config(active_org=org.name)
+    return True
+
+
+def _active_org_not_stored(org: OrganizationRef, subject: str = "It") -> str:
+    return (
+        f"{subject} was not saved as your active organization, because the token came from "
+        f"PIPECAT_TOKEN. Set PIPECAT_ORG={org.name} to select it."
+    )
+
+
+def _choose_org_hint(what: str) -> str:
+    """How to choose an organization: `organizations select` stores the choice
+    for the credentials file's sign-in, so a PIPECAT_TOKEN user sets PIPECAT_ORG."""
+    if API.uses_stored_sign_in():
+        return f"Run [bold]{PIPECAT_CLI_NAME} organizations select[/bold] to choose {what}."
+    return (
+        f"Run [bold]{PIPECAT_CLI_NAME} organizations list[/bold] and set PIPECAT_ORG to "
+        f"choose {what}; the token came from PIPECAT_TOKEN."
+    )
+
+
 def _org_name_param(value: str | None) -> str | None:
     """Check --org-name against the API's rule. Typer's own wording for a bad
     value changes between releases, so the message is this CLI's."""
@@ -682,10 +714,11 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
 
     active_name = config.get("org")
     active_set = False
+    not_stored = False
     if active_name is None and len(organizations) == 1:
         active_name = organizations[0].name
-        update_user_config(active_org=active_name)
-        active_set = True
+        active_set = _store_active_org(organizations[0])
+        not_stored = not active_set
     active = next((o for o in organizations if o.name == active_name), None)
     dashboard_host = config.get("dashboard_host")
     link = billing_link(active.name, None, dashboard_host) if active else None
@@ -697,11 +730,10 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
     ]
     if active and active_set:
         lines.append(f"{_org_label(active)} is now your active organization.")
+    elif active and not_stored:
+        lines.append(_active_org_not_stored(active, _org_label(active)))
     elif active is None:
-        lines.append(
-            f"[dim]Run [bold]{PIPECAT_CLI_NAME} organizations select[/bold] to choose the "
-            "active one.[/dim]"
-        )
+        lines.append(f"[dim]{_choose_org_hint('the active one')}[/dim]")
     trial = None
     if trial_code:
         trial = TrialCodeResult(False, "has_organization")
@@ -821,7 +853,7 @@ async def _onboard_account(
         if created:
             message = (
                 "Your organization was set up, but the answer did not name it. "
-                f"Run [bold]{PIPECAT_CLI_NAME} organizations select[/bold] to choose it."
+                + _choose_org_hint("it")
             )
         else:
             message = (
@@ -830,7 +862,7 @@ async def _onboard_account(
             )
         _fail(message, "organization_unknown")
 
-    update_user_config(active_org=organization.name)
+    active_set = _store_active_org(organization)
 
     trial: TrialCodeResult | None = None
     if trial_code and created:
@@ -847,6 +879,7 @@ async def _onboard_account(
         trial_code=trial,
         unused_org_name=org_name if not created else None,
         unused_display_name=display_name if not created else None,
+        active_organization_set=active_set,
         **await _billing_for(organization),
     )
 
@@ -888,12 +921,13 @@ async def _onboarding_outcome_unknown(
         _fail(f"{unknown}, and your account has no organization yet.\n{retry}", "outcome_unknown")
 
     organization = next((o for o in organizations if o.name == org_name), organizations[0])
-    update_user_config(active_org=organization.name)
+    active_set = _store_active_org(organization)
     return OnboardOutcome(
         outcome="unknown",
         organization=organization,
         other_organizations=[o for o in organizations if o.name != organization.name],
         trial_code=TrialCodeResult(False, "outcome_unknown") if trial_code else None,
+        active_organization_set=active_set,
         **await _billing_for(organization),
     )
 
@@ -943,18 +977,24 @@ def _billing_lines(outcome: OnboardOutcome) -> str:
 
 
 def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
+    org = outcome.organization
     if console.json_output:
         console.output_json(outcome.to_json())
+        if not outcome.active_organization_set:
+            # The words go to stderr in json mode, beside the object's flag.
+            console.print(_active_org_not_stored(org, _org_label(org)))
         return
 
-    org = outcome.organization
+    active = (
+        "It is now your active organization."
+        if outcome.active_organization_set
+        else _active_org_not_stored(org)
+    )
     lines = []
     if outcome.outcome == "created":
-        lines.append(f"Created organization {_org_label(org)}. It is now your active organization.")
+        lines.append(f"Created organization {_org_label(org)}. {active}")
     elif outcome.outcome == "unknown":
-        lines.append(
-            f"Your account now belongs to {_org_label(org)}. It is now your active organization."
-        )
+        lines.append(f"Your account now belongs to {_org_label(org)}. {active}")
         if outcome.other_organizations:
             others = ", ".join(_org_label(o) for o in outcome.other_organizations)
             lines.append(f"It also belongs to: {others}.")
@@ -964,8 +1004,7 @@ def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
         )
     else:
         lines.append(
-            f"Joined organization {_org_label(org)} through a pending invitation. "
-            "It is now your active organization."
+            f"Joined organization {_org_label(org)} through a pending invitation. {active}"
         )
         others = [o for o in outcome.joined_organizations if o.name != org.name]
         if others:
