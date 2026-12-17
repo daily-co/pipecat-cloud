@@ -592,6 +592,8 @@ def _could_not_stop(e: pending_login.PendingLoginError) -> str:
         f"Could not stop the login waiting in the background ({escape(e.description)}), "
         "so it could still sign this computer in."
     )
+    if e.untrusted_lock_file:
+        return f"{message} {_untrusted_lock_file(e.untrusted_lock_file)} Delete it and try again."
     if e.lock_unsupported:
         return (
             f"{message} File locks don't work where your Pipecat Cloud config is stored. "
@@ -608,12 +610,24 @@ def _could_not_stop_after_storing(e: pending_login.PendingLoginError) -> str:
         "Signed in, and the sign-in is stored. Could not stop the login waiting in the "
         f"background ({escape(e.description)}): if its link is used, it replaces this sign-in."
     )
+    if e.untrusted_lock_file:
+        return (
+            f"{message} {_untrusted_lock_file(e.untrusted_lock_file)} Delete it, then check "
+            f"on the other login with [bold]{STATUS_COMMAND}[/bold]."
+        )
     if e.lock_unsupported:
         return (
             f"{message} File locks don't work where your Pipecat Cloud config is stored. "
             f"Delete [bold]{escape(pending_login.state_path())}[/bold] to stop it."
         )
     return f"{message} Check on it with [bold]{STATUS_COMMAND}[/bold]."
+
+
+def _untrusted_lock_file(path: str) -> str:
+    return (
+        f"The lock file [bold]{escape(path)}[/bold] isn't a regular file you own, "
+        "so it can't be used."
+    )
 
 
 def _stop_background_login() -> pending_login.LoginState | None:

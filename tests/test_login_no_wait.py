@@ -2579,6 +2579,9 @@ class TestABlockingLoginThatFinishes:
         # What keeps the sign-in: not using the other link. Not another trip to the browser.
         assert "if its link is used, it replaces this sign-in" in error
         assert "Try again" not in error
+        # A lock held too long: locks work here, so nothing needs deleting.
+        assert f"Check on it with {auth.STATUS_COMMAND}" in error
+        assert "File locks don't work" not in error
         assert stored(config_file)["token"] == "blocking-token"
 
 
@@ -2790,7 +2793,7 @@ class TestCommandsRefreshingAtOnce:
         assert stored(config_file)["token"] == "pcc_pat_0123456789abcdef"
 
 
-# ---- Round 2: lock files, the refresh's bound, logout's window, Ctrl-C
+# ---- Round 2: lock files, the refresh's bound, logout's window, an error while starting
 
 
 def hold_lock(path: str) -> int:
@@ -2829,19 +2832,103 @@ class TestALockFileThatIsntThisUsers:
         fd = hold_lock(pending_login._lock_path())
         owned_by_someone_else(pending_login._lock_path(), monkeypatch)
         try:
-            with pytest.raises(OSError) as raised:
+            with pytest.raises(pending_login.UntrustedLockFileError) as raised:
                 with pending_login.state_lock():
                     pass
         finally:
             let_go(fd)
 
-        assert not isinstance(raised.value, TimeoutError)
+        assert raised.value.filename == pending_login._lock_path()
 
     def test_one_that_isnt_a_regular_file_is_refused(self, config_file):
         os.mkfifo(refresh_lock_path())
 
         with pytest.raises(OSError):
             pending_login._open_lock_file(refresh_lock_path())
+
+
+class TestWhyALoginCouldntBeStopped:
+    """What to do about it depends on why the state's lock couldn't be taken."""
+
+    def test_a_lock_held_too_long_is_worth_trying_again(self, fake, config_file, monkeypatch):
+        monkeypatch.setattr(pending_login, "LOCK_TIMEOUT_SECONDS", 0.2)
+        record(a_login("pending"))
+        fd = hold_lock(pending_login._lock_path())
+        try:
+            result = invoke("logout")
+        finally:
+            let_go(fd)
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "state_unavailable"
+        assert "Try again in a moment" in error["error"]
+        assert "File locks don't work" not in error["error"]
+
+    @pytest.mark.skipif(not POSIX, reason="file owners and symlinks")
+    @pytest.mark.parametrize("lock_file", ["another_users", "a_symlink"])
+    def test_a_lock_file_that_isnt_this_users_is_named(
+        self, fake, config_file, monkeypatch, tmp_path, lock_file
+    ):
+        record(a_login("pending"))
+        lock = pending_login._lock_path()
+        if lock_file == "another_users":
+            owned_by_someone_else(lock, monkeypatch)
+        else:
+            os.remove(lock)
+            os.symlink(tmp_path / "elsewhere", lock)
+
+        result = invoke("logout")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "state_unavailable"
+        assert f"The lock file {lock} isn't a regular file you own" in error["error"]
+        assert "Delete it and try again." in error["error"]
+        assert "File locks don't work" not in error["error"]
+
+    @pytest.mark.skipif(not POSIX, reason="file owners")
+    def test_one_found_once_the_sign_in_is_stored_is_named(self, fake, config_file, monkeypatch):
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        async def sign_in():
+            record(a_login())
+            owned_by_someone_else(pending_login._lock_path(), monkeypatch)
+            return dict(BLOCKING_TOKENS)
+
+        monkeypatch.setattr(auth, "_sign_in", sign_in)
+
+        result = invoke("login")
+
+        assert result.exit_code == 1
+        payload = jsonlib.loads(result.stdout)
+        assert payload["signed_in"] is True
+        error = payload["error"]["error"]
+        assert f"The lock file {pending_login._lock_path()} isn't a regular file you own" in error
+        assert f"Delete it, then check on the other login with {auth.STATUS_COMMAND}" in error
+        assert "File locks don't work" not in error
+        assert stored(config_file)["token"] == "blocking-token"
+
+    @pytest.mark.skipif(not POSIX, reason="symlinks")
+    def test_one_found_when_starting_is_named(self, fake, config_file, tmp_path):
+        lock = pending_login._lock_path()
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        os.symlink(tmp_path / "elsewhere", lock)
+
+        result = invoke("login", "--no-wait")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "state_unavailable"
+        assert f"The lock file {lock} isn't a regular file you own" in error["error"]
+        assert "UntrustedLockFileError" not in error["error"]
+
+
+def renewed_by_another_command(refresh_token: str = "a-refresh-0") -> str:
+    return (
+        f'token = "a-refreshed-0"\nrefresh_token = "{refresh_token}"\n'
+        f'token_expires_at = {time.time() + 3600}\norg = "a-org"\n'
+    )
 
 
 class TestTheRefreshOnItsOwnBound:
@@ -2911,17 +2998,65 @@ class TestTheRefreshOnItsOwnBound:
     async def test_without_discovery_a_token_another_command_stored_is_still_used(
         self, fake, config_file, account_a, monkeypatch
     ):
-        monkeypatch.setattr(auth, "discover_refresh_endpoint", AsyncMock(return_value=None))
-        # Another command refreshed the sign-in since this one read it.
-        config_file.write_text(
-            'token = "a-refreshed-0"\nrefresh_token = "a-refresh-0"\n'
-            f'token_expires_at = {time.time() + 3600}\norg = "a-org"\n'
-        )
+        async def fails_as_another_command_stores():
+            # Another command refreshed the sign-in while this one looked for
+            # where to send its own refresh.
+            config_file.write_text(renewed_by_another_command())
+            return None
+
+        monkeypatch.setattr(auth, "discover_refresh_endpoint", fails_as_another_command_stores)
 
         token = await _API("a-token", is_cli=True)._refresh_oauth_token()
 
         assert token == "a-refreshed-0"
         assert fake.refreshes == []
+
+    @pytest.mark.asyncio
+    async def test_the_refresh_lock_is_free_while_discovery_runs(
+        self, fake, config_file, account_a, monkeypatch
+    ):
+        """Discovery can take its whole bound: no other command waits on it."""
+        free: list[bool] = []
+
+        async def discovery_that_tries_the_lock(_issuer):
+            fd = pending_login._open_lock_file(refresh_lock_path())
+            try:
+                free.append(pending_login._try_lock(fd))
+                if free[-1]:
+                    pending_login._unlock(fd)
+            finally:
+                os.close(fd)
+            return fake.discovery
+
+        monkeypatch.setattr(auth, "_fetch_oidc_discovery", discovery_that_tries_the_lock)
+
+        token = await _API("a-token", is_cli=True)._refresh_oauth_token()
+
+        assert free == [True]
+        assert token == stored(config_file)["token"] == "a-refreshed-1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refresh_token", ["a-refresh-0", "a-refresh"], ids=["rotated", "not_rotated"]
+    )
+    async def test_a_sign_in_another_command_renewed_is_used_with_no_request_and_no_lock(
+        self, fake, config_file, account_a, refresh_token
+    ):
+        """This command read the sign-in before another refreshed it, whether or
+        not the provider rotated the refresh token."""
+        config_file.write_text(renewed_by_another_command(refresh_token))
+        fd = hold_lock(refresh_lock_path())  # A third command is refreshing.
+        try:
+            started = time.monotonic()
+            token = await asyncio.wait_for(_API("a-token", is_cli=True)._refresh_oauth_token(), 5)
+            elapsed = time.monotonic() - started
+        finally:
+            let_go(fd)
+
+        assert token == "a-refreshed-0"
+        assert fake.sent("GET", "/auth/config") == []
+        assert fake.refreshes == []
+        assert elapsed < 2
 
 
 class TestALoginStartedWhileLoggingOut:
@@ -2979,19 +3114,23 @@ class TestALoginStartedWhileLoggingOut:
         assert status_json()["login"]["status"] == "none"
 
 
-class TestCtrlCWhileStarting:
+class TestAnErrorWhileStarting:
+    """Something unexpected part way through the start. Not a Ctrl-C in the CLI:
+    `auth login` runs on synchronicity's event-loop thread, and SIGINT reaches only
+    the main thread, so a Ctrl-C never raises in `start_waiter`."""
+
     @pytest.mark.parametrize("when", ["before_the_answer", "as_the_answer_arrives"])
     def test_leaves_no_login_waiting(self, fake, config_file, waiters, monkeypatch, when):
         real_read_line = pending_login._read_line
 
-        def interrupted(stream, timeout):
+        def fails(stream, timeout):
             if when == "as_the_answer_arrives":
                 assert real_read_line(stream, timeout)  # The waiter has begun.
-            raise KeyboardInterrupt
+            raise RuntimeError("unexpected")
 
-        monkeypatch.setattr(pending_login, "_read_line", interrupted)
+        monkeypatch.setattr(pending_login, "_read_line", fails)
 
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(RuntimeError):
             pending_login.start_waiter(waiter_params(fake))
 
         [spawned] = waiters.started

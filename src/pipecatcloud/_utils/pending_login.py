@@ -219,16 +219,41 @@ def _remove(path: str) -> None:
 # can't be mistaken for an unrelated process that was given the same number.
 
 
+class UntrustedLockFileError(PermissionError):
+    """A lock file that isn't a regular file this user owns. Its `filename` is
+    the file's path."""
+
+    def __init__(self, path: str):
+        super().__init__(errno.EPERM, "not a regular file this user owns", path)
+
+
+def _untrusted(info: os.stat_result) -> bool:
+    getuid = getattr(os, "getuid", None)  # POSIX only
+    return not stat.S_ISREG(info.st_mode) or (getuid is not None and info.st_uid != getuid())
+
+
 def _open_lock_file(path: str) -> int:
-    """Open a lock file, made 0600 if it is new. Raises OSError for one that isn't
-    a regular file, or that another user owns (POSIX): in a directory others can
-    write to, they could make it and hold its lock to keep this user waiting. The
-    caller then goes on as where locks don't work, at once."""
+    """Open a lock file, made 0600 if it is new. Raises UntrustedLockFileError for
+    one that isn't a regular file, or that another user owns (POSIX): in a
+    directory others can write to, they could make it and hold its lock to keep
+    this user waiting. The caller then goes on as where locks don't work, at once.
+    Other failures to open it raise OSError."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or _owned_by_another_user(fd):
-            raise OSError(errno.EPERM, "not a lock file of this user's own")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    except OSError:
+        # A symlink, a directory, or a file this user can't open, such as one
+        # a command run with sudo made.
+        try:
+            untrusted = _untrusted(os.lstat(path))
+        except OSError:
+            untrusted = False
+        if untrusted:
+            raise UntrustedLockFileError(path) from None
+        raise
+    try:
+        if _untrusted(os.fstat(fd)):
+            raise UntrustedLockFileError(path)
     except BaseException:
         os.close(fd)
         raise
@@ -580,9 +605,19 @@ class PendingLoginError(Exception):
     def __init__(self, cause: BaseException):
         super().__init__(describe_exception(cause))
         self.description = describe_exception(cause)
-        # A lock that failed outright, not one another process held too long:
-        # waiting won't help on this filesystem.
-        self.lock_unsupported = isinstance(cause, OSError)
+        # The lock file there isn't this user's own: deleting it lets the next
+        # command make one that is.
+        self.untrusted_lock_file: str | None = (
+            str(cause.filename) if isinstance(cause, UntrustedLockFileError) else None
+        )
+        # A lock that failed outright on this filesystem, where waiting won't
+        # help. Not one another process held too long (TimeoutError, an OSError
+        # too), nor an untrusted lock file.
+        self.lock_unsupported = (
+            isinstance(cause, OSError)
+            and not isinstance(cause, TimeoutError)
+            and self.untrusted_lock_file is None
+        )
 
 
 def cancel_pending_login(wait_seconds: float = SUPERSEDE_WAIT_SECONDS) -> LoginState | None:
@@ -801,6 +836,12 @@ def start_waiter(params: dict, timeout: float = HANDSHAKE_TIMEOUT_SECONDS) -> di
     # Before the waiter runs: only this record lets it begin.
     try:
         record_start(nonce)
+    except UntrustedLockFileError as e:
+        raise WaiterStartError(
+            "state_unavailable",
+            f"The lock file {e.filename} isn't a regular file you own, so it can't be used. "
+            "Delete it and try again.",
+        ) from None
     except (OSError, TimeoutError) as e:
         raise WaiterStartError(
             "state_unavailable", f"Could not record the login ({describe_exception(e)})."
@@ -816,9 +857,15 @@ def start_waiter(params: dict, timeout: float = HANDSHAKE_TIMEOUT_SECONDS) -> di
             withdraw_start(nonce)
         raise
     except BaseException:
-        # Ctrl-C, or anything unexpected, part way through: the CLI reports no
-        # link, so no login may go on with one. Its child is stopped, and its start
-        # forgotten for the interpreter a launcher may leave behind.
+        # Anything unexpected part way through: the CLI reports no link, so no
+        # login may go on with one. Its child is stopped, and its start forgotten
+        # for the interpreter a launcher may leave behind.
+        #
+        # Not a Ctrl-C in the CLI: `auth login` runs on synchronicity's event-loop
+        # thread, and SIGINT reaches only the main thread. A first Ctrl-C is
+        # ignored: the start finishes and the link is shown. A second abandons the
+        # start part way, and the login it leaves expires on its own
+        # (LOGIN_TIMEOUT_SECONDS in auth.py).
         if process is not None:
             _stop_own_child(process)
         withdraw_start(nonce)

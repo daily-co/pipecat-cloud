@@ -181,7 +181,9 @@ class _API:
 
         It holds `pending_login.refresh_lock` from reading the credentials to
         storing the new token, so commands refreshing at once send the refresh
-        token once: the others use the token the first stored.
+        token once: the others use the token the first stored. A token another
+        command stored before this one began to refresh is used at once, with no
+        lock and no request.
         """
         # Inline import: auth.py → cli/api.py → api.py creates a circular
         # dependency at module load time. Importing here (at call time)
@@ -197,6 +199,16 @@ class _API:
         refresh_token = cli_config.get("refresh_token", use_env=False)
         if not refresh_token:
             return None
+
+        # Another command may have renewed the sign-in since this one read it: its
+        # token is then used with no request and no lock. This command read an
+        # expiry that was due, so only a write can have made the stored one fresh,
+        # whether or not the provider rotated the refresh token. The credentials
+        # file is replaced whole by a rename, so it reads whole without the lock.
+        reload_user_config()
+        if not _expires_soon(cli_config.get("token_expires_at", use_env=False)):
+            logger.debug("The stored sign-in was renewed by another command; using it")
+            return self._use_stored_token()
 
         # Where to send it, found before the lock: that needs none, so no other
         # command waits on it, and it takes none of the token request's time.
