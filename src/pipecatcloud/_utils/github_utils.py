@@ -99,21 +99,18 @@ def describe_deploy_status(status: str | None) -> str:
     return (status or "unknown").replace("_", " ")
 
 
-def describe_deploy(deploy: dict | None, ready: bool | None = None) -> str:
+def describe_deploy(deploy: dict | None) -> str:
     """A deploy attempt as `status (abc1234)`, with its reason when it failed.
 
-    `ready` is the agent's readiness, when known. A deploy rolling out is
-    still starting by definition. One reported `succeeded` while the agent
-    isn't ready comes from an API that marks a deploy succeeded once it is
-    applied, before its agent is serving (VAP-95), so it says so rather than
-    let "succeeded" read as "the new version is serving".
+    A deploy rolling out is applied but its agent is not yet ready (VAP-95),
+    so it says the agent is still starting.
     """
     if not deploy:
         return "—"
     status = deploy.get("status", "unknown")
     sha = deploy.get("commitSha")
     notes = [short_sha(sha)] if sha else []
-    if status == "rolling_out" or (status == "succeeded" and ready is False):
+    if status == "rolling_out":
         notes.append(AGENT_STARTING)
     label = describe_deploy_status(status)
     text = f"{label} ({'; '.join(notes)})" if notes else label

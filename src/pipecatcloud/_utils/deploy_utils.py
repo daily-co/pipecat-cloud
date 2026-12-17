@@ -736,6 +736,12 @@ def with_deploy_config(func: Callable) -> Callable:
 # deploy; the cap exists so a wedged build can't hang a CI job forever, not to
 # express an expected duration.
 GIT_DEPLOY_WAIT_SECONDS = 20 * 60
+# Once a deploy is rolling out, the wait runs at least this long from when it
+# first saw that status. The API fails a rollout whose agent never becomes
+# ready 15 minutes after it was applied, checking about once a minute, so this
+# outlasts that decision: `--wait` must not hand back a rollout that is about
+# to fail as merely still in progress.
+GIT_ROLLOUT_WAIT_SECONDS = 17 * 60
 GIT_DEPLOY_POLL_SECONDS = 5
 
 
@@ -790,6 +796,7 @@ async def follow_git_deploy(agent_name: str, org: str | None, commit_sha: str) -
     from pipecatcloud.cli.api import API
 
     deadline = time.monotonic() + GIT_DEPLOY_WAIT_SECONDS
+    rollout_seen = False
     latest: dict | None = None
     last_status: str | None = None
 
@@ -820,6 +827,11 @@ async def follow_git_deploy(agent_name: str, org: str | None, commit_sha: str) -
                     if status_value != last_status:
                         last_status = status_value
                         live.update(f"[dim]Deploy {describe_deploy_status(status_value)}...[/dim]")
+                    if status_value == "rolling_out" and not rollout_seen:
+                        # A slow build must not eat into the rollout's own
+                        # budget, or the wait ends before the API decides.
+                        rollout_seen = True
+                        deadline = max(deadline, time.monotonic() + GIT_ROLLOUT_WAIT_SECONDS)
                     if not is_deploy_in_flight(candidate):
                         return GitDeployResult(GitDeployWait.TERMINAL, deploy=latest)
             await asyncio.sleep(GIT_DEPLOY_POLL_SECONDS)

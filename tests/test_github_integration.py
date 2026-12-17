@@ -142,23 +142,6 @@ def test_describe_deploy_rolling_out_says_the_agent_is_starting():
     )
 
 
-def test_describe_deploy_succeeded_but_not_ready_says_the_agent_is_starting():
-    """An API that marks a deploy succeeded once applied (VAP-95) must not
-    read as the new version serving while the agent isn't ready."""
-    deploy = {"status": "succeeded", "commitSha": "abc1234def"}
-    assert describe_deploy(deploy, ready=False) == (
-        "succeeded (abc1234; agent starting, not ready yet)"
-    )
-    assert describe_deploy(deploy, ready=True) == "succeeded (abc1234)"
-    assert describe_deploy(deploy) == "succeeded (abc1234)"
-
-
-def test_describe_deploy_failed_reason_is_unchanged_by_readiness():
-    assert describe_deploy(
-        {"status": "failed", "commitSha": "abc1234def", "reason": "boom"}, ready=False
-    ) == ("failed (abc1234): boom")
-
-
 def test_binding_summary_dashes_when_unlinked():
     assert binding_summary(None) == "—"
     assert binding_summary({"repoFullName": "a/b", "branch": "main"}) == "a/b@main"
@@ -985,6 +968,39 @@ async def test_follow_git_deploy_reports_an_unfinished_attempt_as_in_flight():
     assert result.deploy == {"status": "building", "commitSha": "abc"}
 
 
+@pytest.mark.asyncio
+async def test_follow_git_deploy_gives_a_rollout_its_own_budget():
+    """A slow build must not leave the rollout less time than the API takes to
+    fail it, or `--wait` reports a rollout about to fail as still in flight."""
+    from pipecatcloud._utils import deploy_utils
+
+    mock_api = MagicMock()
+    responses = [
+        ({"latestDeploy": {"status": "building", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "rolling_out", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "rolling_out", "commitSha": "abc"}}, None),
+        ({"latestDeploy": {"status": "failed", "commitSha": "abc"}}, None),
+    ]
+    mock_api.bubble_error.return_value.agent = AsyncMock(side_effect=responses)
+    wait = deploy_utils.GIT_DEPLOY_WAIT_SECONDS
+    rollout = deploy_utils.GIT_ROLLOUT_WAIT_SECONDS
+    # Start; check 1 (building); check 2 (rolling out, 19 min in), then the
+    # rollout's budget starts; check 3 past the first deadline but inside the
+    # rollout's; check 4 sees it fail.
+    clock = [0.0, 0.0, wait - 60, wait - 60, wait + 60, wait - 60 + rollout - 1]
+    with (
+        patch("pipecatcloud.cli.api.API", mock_api),
+        patch.object(deploy_utils.asyncio, "sleep", new_callable=AsyncMock),
+        patch.object(deploy_utils.time, "monotonic", side_effect=clock),
+    ):
+        result = await deploy_utils.follow_git_deploy(
+            agent_name="my-agent", org="test-org", commit_sha="abc"
+        )
+
+    assert result.outcome is GitDeployWait.TERMINAL
+    assert result.deploy == {"status": "failed", "commitSha": "abc"}
+
+
 class TestReportGitDeployResult:
     """Exit codes carry the CI contract: only an observed failure and a
     never-observed deploy are non-zero."""
@@ -1092,20 +1108,12 @@ def _linked_with_deploy(**extra):
     }
 
 
-def test_git_status_rows_flag_a_succeeded_deploy_whose_agent_is_not_ready():
-    rows = dict(_git_status_rows(_linked_with_deploy(ready=False)))
-    assert rows["Latest Deploy"] == "succeeded (abc1234; agent starting, not ready yet)"
-
-
-def test_git_status_rows_leave_a_ready_agents_deploy_alone():
-    rows = dict(_git_status_rows(_linked_with_deploy(ready=True)))
-    assert rows["Latest Deploy"] == "succeeded (abc1234)"
-
-
-def test_git_status_rows_ignore_readiness_of_an_agent_scaled_to_zero():
-    """Max 0 agents is never ready by design, so it says nothing about a deploy."""
-    rows = dict(_git_status_rows(_linked_with_deploy(ready=False, autoScaling={"maxReplicas": 0})))
-    assert rows["Latest Deploy"] == "succeeded (abc1234)"
+def test_git_status_rows_take_succeeded_at_its_word_whatever_the_readiness():
+    """Since VAP-95 a deploy succeeds only once its agent is ready, so a later
+    `ready: false` (a crash, or scaling down) says nothing about the deploy."""
+    for ready in (True, False):
+        rows = dict(_git_status_rows(_linked_with_deploy(ready=ready)))
+        assert rows["Latest Deploy"] == "succeeded (abc1234)"
 
 
 def test_git_status_rows_report_the_default_dockerfile_path():
