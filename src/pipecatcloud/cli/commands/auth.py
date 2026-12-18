@@ -11,6 +11,8 @@ import html
 import os
 import re
 import secrets
+import shlex
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -1110,21 +1112,61 @@ def _active_org_overridden(org: OrganizationRef, override: str, subject: str = "
     )
 
 
-def _rerun_hint() -> str:
-    """What running onboard again does after an answer that was lost or could
-    not be read: it checks first, and stores the organization only for the
-    credentials file's sign-in."""
-    rerun = f"Run [bold]{ONBOARD_COMMAND}[/bold] again: it checks first, and "
-    if API.uses_stored_sign_in():
-        return (
-            rerun
-            + "if the organization was created and is your only one, makes it your active one."
+def _shell_quote(value: str) -> str:
+    """A value quoted for the shell the command is likely run from."""
+    if os.name == "nt":
+        return subprocess.list2cmdline([value])
+    return shlex.quote(value)
+
+
+def _onboard_command(org_name: str | None, display_name: str | None, trial_code: str | None) -> str:
+    """This run's onboard command with its options. A trial code is shown as a
+    placeholder: the output can end up in logs and transcripts."""
+    parts = [ONBOARD_COMMAND]
+    if org_name:
+        parts += ["--org-name", _shell_quote(org_name)]
+    if display_name:
+        parts += ["--display-name", _shell_quote(display_name)]
+    if trial_code:
+        parts += ["--trial-code", "<trial-code>"]
+    return " ".join(parts)
+
+
+def _rerun_hint(org_name: str | None, display_name: str | None, trial_code: str | None) -> str:
+    """What to do after an answer that was lost or could not be read: look
+    first, and run the same command again only when nothing is listed. A bare
+    rerun is not the advice: its check makes an account's only organization the
+    active one, which after an uncertain answer may be one this run did not set
+    up, and without the options it could set up a different one."""
+    if org_name:
+        found = f"If '{org_name}' is listed, the request set it up."
+        missing = "If it isn't listed"
+    else:
+        found = "If an organization is listed, it may be the one the request set up."
+        missing = "If none is listed"
+    lines = [
+        f"Check first with [bold]{PIPECAT_CLI_NAME} organizations list[/bold].",
+        f"{found} {_choose_org_hint('it')}",
+    ]
+    env_org = os.environ.get("PIPECAT_ORG")
+    if env_org and API.uses_stored_sign_in():
+        lines.append(
+            f"PIPECAT_ORG is set to '{escape(env_org)}', and commands use that organization "
+            "while it is set."
         )
-    return (
-        rerun + "reports the organization if it was created. The token came from "
-        "PIPECAT_TOKEN, so the organization is not saved as your active one; set "
-        "PIPECAT_ORG to select it."
-    )
+    if trial_code:
+        where = (
+            billing_link(org_name, None, config.get("dashboard_host"))
+            if org_name
+            else config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
+        )
+        lines.append(
+            "The trial code was not redeemed. If the organization is listed, redeem it on "
+            f"its billing page:\n{escape(where)}"
+        )
+    command = _onboard_command(org_name, display_name, trial_code)
+    lines.append(f"{missing}, run the same command again:\n  [bold]{escape(command)}[/bold]")
+    return "\n".join(lines)
 
 
 def _choose_org_hint(what: str) -> str:
@@ -1309,9 +1351,10 @@ async def _create_or_join(
             what = f"failed with status {status} at a gateway" if status else "got no answer"
             _fail(
                 f"The request to set up your organization {what}, so it may or may not "
-                f"have created one.\n{_rerun_hint()}",
+                f"have created one.\n{_rerun_hint(org_name, display_name, trial_code)}",
                 "no_response",
                 status=status,
+                retry_command=_onboard_command(org_name, display_name, trial_code),
             )
         API.print_error()
         if prompt and status == 400:
@@ -1435,7 +1478,7 @@ async def _onboard_account(
 
     outcome = onboarding_answer_outcome(data)
     if outcome is None:
-        return await _onboarding_outcome_unknown(org_name, trial_code)
+        return await _onboarding_outcome_unknown(org_name, display_name, trial_code)
 
     created = outcome == "created"
     named = OrganizationRef.from_api(data.get("organization"))
@@ -1499,7 +1542,7 @@ async def _billing_for(organization: OrganizationRef) -> dict:
 
 
 async def _onboarding_outcome_unknown(
-    org_name: str | None, trial_code: str | None
+    org_name: str | None, display_name: str | None, trial_code: str | None
 ) -> OnboardOutcome:
     """The API answered, but not in a shape that says whether it created an
     organization or joined the account to one (a body that could not be read,
@@ -1513,7 +1556,8 @@ async def _onboarding_outcome_unknown(
     unknown = (
         "The request to set up your organization was answered, but the answer could not be read"
     )
-    retry = _rerun_hint()
+    retry = _rerun_hint(org_name, display_name, trial_code)
+    retry_command = _onboard_command(org_name, display_name, trial_code)
     trial = TrialCodeResult(False, "outcome_unknown") if trial_code else None
     trial_json = trial.to_json() if trial else None
     try:
@@ -1525,6 +1569,7 @@ async def _onboarding_outcome_unknown(
             "outcome_unknown",
             organizations=None,
             trial_code=trial_json,
+            retry_command=retry_command,
         )
     if not organizations:
         _fail(
@@ -1532,6 +1577,7 @@ async def _onboarding_outcome_unknown(
             "outcome_unknown",
             organizations=[],
             trial_code=trial_json,
+            retry_command=retry_command,
         )
 
     organization = next((o for o in organizations if o.name == org_name), None)
