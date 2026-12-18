@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import shlex
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -1150,10 +1149,31 @@ def _active_org_overridden(org: OrganizationRef, override: str, subject: str = "
     )
 
 
+# A PowerShell word that needs no quotes: it can't start a parameter, a
+# variable, a splat or an expression.
+_POWERSHELL_BARE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# PowerShell reads each of these as a single quote, ending a quoted string.
+_POWERSHELL_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _powershell_quote(value: str) -> str:
+    """A value quoted for PowerShell: a single-quoted string is taken
+    literally ($ and backticks included), with each single quote doubled."""
+    if _POWERSHELL_BARE.fullmatch(value):
+        return value
+    quoted = "".join(c * 2 if c in _POWERSHELL_SINGLE_QUOTES else c for c in value)
+    return f"'{quoted}'"
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
 def _shell_quote(value: str) -> str:
-    """A value quoted for the shell the command is likely run from."""
-    if os.name == "nt":
-        return subprocess.list2cmdline([value])
+    """A value quoted for the shell the command is likely run from: PowerShell
+    on Windows, a POSIX shell elsewhere."""
+    if _on_windows():
+        return _powershell_quote(value)
     return shlex.quote(value)
 
 
@@ -1172,16 +1192,14 @@ def _onboard_command(org_name: str | None, display_name: str | None, trial_code:
 
 def _rerun_hint(org_name: str | None, display_name: str | None, trial_code: str | None) -> str:
     """What to do after an answer that was lost or could not be read: look
-    first, and run the same command again only when nothing is listed. A bare
-    rerun is not the advice: its check makes an account's only organization the
-    active one, which after an uncertain answer may be one this run did not set
-    up, and without the options it could set up a different one."""
+    first, and run the same command again only when no organization is listed.
+    A listed organization shows membership only: a request with an ID can join
+    an invitation to it as well as create it. A bare rerun is not the advice:
+    without the options it could set up a different organization."""
     if org_name:
-        found = f"If '{org_name}' is listed, the request set it up."
-        missing = "If it isn't listed"
+        found = f"If '{org_name}' is listed, your account belongs to it."
     else:
-        found = "If an organization is listed, it may be the one the request set up."
-        missing = "If none is listed"
+        found = "If an organization is listed, your account belongs to it."
     lines = [
         f"Check first with [bold]{PIPECAT_CLI_NAME} organizations list[/bold].",
         f"{found} {_choose_org_hint('it')}",
@@ -1193,17 +1211,24 @@ def _rerun_hint(org_name: str | None, display_name: str | None, trial_code: str 
             "while it is set."
         )
     if trial_code:
-        where = (
-            billing_link(org_name, None, config.get("dashboard_host"))
-            if org_name
-            else config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
-        )
+        if org_name:
+            known = f"If you know it created '{org_name}', redeem the code on its billing page"
+            where = billing_link(org_name, None, config.get("dashboard_host"))
+        else:
+            known = (
+                "If you know it created one, redeem the code on that organization's billing "
+                "page in the dashboard"
+            )
+            where = config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
         lines.append(
-            "The trial code was not redeemed. If the organization is listed, redeem it on "
-            f"its billing page:\n{escape(where)}"
+            "The trial code was not redeemed. It applies only to an organization this request "
+            f"created, and the list can't show that. {known}:\n{escape(where)}"
         )
     command = _onboard_command(org_name, display_name, trial_code)
-    lines.append(f"{missing}, run the same command again:\n  [bold]{escape(command)}[/bold]")
+    lines.append(
+        "If no organization is listed, run the same command again:\n"
+        f"  [bold]{escape(command)}[/bold]"
+    )
     return "\n".join(lines)
 
 
@@ -1278,7 +1303,9 @@ async def _prompt_for_display_name() -> str | None:
     return answer or None
 
 
-async def _refuse_if_account_has_organization(trial_code: str | None = None) -> None:
+async def _refuse_if_account_has_organization(
+    trial_code: str | None = None, org_name: str | None = None
+) -> None:
     """Stop when the account already belongs to an organization.
 
     The API creates an organization every time onboarding is asked, whatever
@@ -1287,8 +1314,10 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
     retry still finishes what it safely can: when the account has exactly one
     organization and the active one is not it (none is stored, or the one
     stored is another account's, left from an earlier sign-in), that one
-    becomes active. A trial code is never redeemed here; the billing page is
-    where to redeem it.
+    becomes active, provided it can be the one asked for: no ID was given
+    (`org_name`), or it has that ID. Another one is left as it is, since it
+    is not what this run set out to set up. A trial code is never redeemed
+    here; the billing page is where to redeem it.
     """
     try:
         with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
@@ -1310,7 +1339,12 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
         active_name = config.get("org")
     active_set = False
     not_stored = None
-    if len(organizations) == 1 and active_name not in {o.name for o in organizations}:
+    only = organizations[0] if len(organizations) == 1 else None
+    if (
+        only is not None
+        and active_name != only.name
+        and (org_name is None or org_name == only.name)
+    ):
         active_name = organizations[0].name
         not_stored = _store_active_org(organizations[0])
         active_set = not_stored is None
@@ -1376,7 +1410,7 @@ async def _create_or_join(
     before every attempt. When prompting, an ID the API refuses (taken or
     reserved) is asked for again. Returns the answer and the ID sent."""
     while True:
-        await _refuse_if_account_has_organization(trial_code)
+        await _refuse_if_account_has_organization(trial_code, org_name)
         _refuse_personal_access_token()
         with console.status("[dim]Setting up your organization...[/dim]", spinner="dots"):
             data, error = await API.bubble_error().onboarding(
@@ -1505,7 +1539,7 @@ async def _onboard_account(
     one, redeem a trial code on it, and read its billing status."""
     if prompt:
         # Before asking anything, so an account that can't onboard isn't asked.
-        await _refuse_if_account_has_organization(trial_code)
+        await _refuse_if_account_has_organization(trial_code, org_name)
         _refuse_personal_access_token()
         if org_name is None:
             org_name = await _prompt_for_org_name()

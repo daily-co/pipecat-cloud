@@ -508,6 +508,36 @@ class TestOnboardRefusesASecondOrganization:
         assert "is now your active organization" not in result.output
         assert "organizations select" not in result.output
 
+    def test_an_only_organization_with_another_id_than_asked_for_is_not_made_active(
+        self, api_server, config_file
+    ):
+        # A rerun for 'mine' that finds only 'beta' leaves the active one alone.
+        api_server.route("GET", ORGS, org_list(("beta", "Beta")))
+
+        result = invoke("onboard", "--org-name", "mine")
+        json_result = invoke("onboard", "--org-name", "mine", output="json")
+
+        assert result.exit_code == 1
+        assert api_server.sent("POST", ONBOARDING) == []
+        assert "already belongs to an organization: Beta (beta)" in result.output
+        assert "is now your active organization" not in result.output
+        assert "organizations select" in result.output
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["active_organization"] is None
+        assert error["active_organization_set"] is False
+
+    def test_an_only_organization_with_the_id_asked_for_is_made_active(
+        self, api_server, config_file
+    ):
+        api_server.route("GET", ORGS, org_list(("mine", "Mine")))
+
+        result = invoke("onboard", "--org-name", "mine")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "mine"
+        assert "Mine (mine) is now your active organization" in result.output
+
     def test_another_accounts_stored_organization_is_replaced_by_the_only_one(
         self, api_server, config_file, monkeypatch
     ):
@@ -1562,12 +1592,18 @@ class TestOnboardLostAnswer:
         assert result.exit_code == 1
         assert "SECRET-123" not in result.output
         assert "--trial-code <trial-code>" in result.output
+        # A listed organization shows membership, not that this request created it.
+        assert "If 'my-workspace' is listed, your account belongs to it" in result.output
+        assert "set it up" not in result.output
         assert "The trial code was not redeemed" in result.output
+        assert "applies only to an organization this request created" in result.output
+        assert "If you know it created 'my-workspace'" in result.output
+        assert "If the organization is listed, redeem" not in result.output
         assert "https://pipecat.daily.co/my-workspace/settings/billing" in result.output
         assert "SECRET-123" not in json_result.stdout + json_result.stderr
         command = jsonlib.loads(json_result.stdout)["error"]["retry_command"]
         if os.name == "nt":
-            assert command.endswith('--display-name "My Team\'s" --trial-code <trial-code>')
+            assert command.endswith("--display-name 'My Team''s' --trial-code <trial-code>")
         else:
             assert shlex.split(command) == [
                 "pipecat",
@@ -1582,6 +1618,60 @@ class TestOnboardLostAnswer:
                 "<trial-code>",
             ]
 
+    def test_on_windows_the_command_is_quoted_for_powershell(
+        self, api_server, config_file, monkeypatch
+    ):
+        # In double quotes PowerShell would expand $team; single quotes keep it.
+        monkeypatch.setattr(auth, "_on_windows", lambda: True)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+
+        result = invoke(
+            "onboard",
+            "--org-name",
+            "my-workspace",
+            "--display-name",
+            "Research & QA $team",
+            "--trial-code",
+            "SECRET-123",
+            output="json",
+        )
+
+        assert "SECRET-123" not in result.stdout + result.stderr
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["retry_command"] == (
+            "pipecat cloud auth onboard --org-name my-workspace "
+            "--display-name 'Research & QA $team' --trial-code <trial-code>"
+        )
+        assert error["retry_command"] in error["error"]
+
+    def test_elsewhere_a_dollar_sign_survives_the_shell(self, api_server, config_file, monkeypatch):
+        monkeypatch.setattr(auth, "_on_windows", lambda: False)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+
+        result = invoke("onboard", "--display-name", "Research & QA $team", output="json")
+
+        command = jsonlib.loads(result.stdout)["error"]["retry_command"]
+        assert shlex.split(command)[-2:] == ["--display-name", "Research & QA $team"]
+
+    @pytest.mark.parametrize(
+        "value, quoted",
+        [
+            ("my-workspace", "my-workspace"),
+            ("Mine", "Mine"),
+            ("Research & QA $team", "'Research & QA $team'"),
+            ("My Team's", "'My Team''s'"),
+            ("My Team\u2019s", "'My Team\u2019\u2019s'"),
+            ("a`b", "'a`b'"),
+            ("-x", "'-x'"),
+            ("@splat", "'@splat'"),
+            ("", "''"),
+        ],
+    )
+    def test_powershell_quoting(self, value, quoted):
+        assert auth._powershell_quote(value) == quoted
+
     def test_a_generated_id_is_looked_for_then_rerun_without_one(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list())
         api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
@@ -1589,8 +1679,8 @@ class TestOnboardLostAnswer:
         result = invoke("onboard", "--display-name", "Mine", output="json")
 
         error = jsonlib.loads(result.stdout)["error"]
-        assert "If an organization is listed, it may be the one" in error["error"]
-        assert "If none is listed, run the same command again" in error["error"]
+        assert "If an organization is listed, your account belongs to it" in error["error"]
+        assert "If no organization is listed, run the same command again" in error["error"]
         assert error["retry_command"] == "pipecat cloud auth onboard --display-name Mine"
 
     def test_pipecat_org_is_said_to_win_over_a_selection(
