@@ -397,6 +397,12 @@ def _fail(
     raise typer.Exit(exit_code)
 
 
+def _lookup_detail(e: AccountLookupError) -> str:
+    """The end of a sentence about a failed lookup: the API's words, if any."""
+    message = e.error.get("error") if isinstance(e.error, dict) else None
+    return f": {escape(str(message).rstrip('.'))}." if message else "."
+
+
 def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoReturn:
     """Report organizations that could not be read. `signed_in` is for `login`,
     whose sign-in is stored by then: the JSON says so beside the error."""
@@ -405,8 +411,7 @@ def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoRe
             console.output_json({"error": e.error})
         console.unauthorized()
         raise typer.Exit(1)
-    message = e.error.get("error") if isinstance(e.error, dict) else None
-    detail = f": {escape(str(message).rstrip('.'))}." if message else "."
+    detail = _lookup_detail(e)
     if not signed_in:
         _fail(f"Could not read your account's organizations{detail}", "organizations_unavailable")
     _fail(
@@ -623,6 +628,21 @@ def _active_org_not_stored(org: OrganizationRef, subject: str = "It") -> str:
     )
 
 
+def _org_env_override(org: OrganizationRef) -> str | None:
+    """The organization PIPECAT_ORG names, when it is set to another than `org`.
+    Commands use PIPECAT_ORG before the credentials file's active organization."""
+    name = os.environ.get("PIPECAT_ORG")
+    return name if name and name != org.name else None
+
+
+def _active_org_overridden(org: OrganizationRef, override: str, subject: str = "It") -> str:
+    return (
+        f"{subject} was saved as your active organization, but PIPECAT_ORG is set to "
+        f"'{escape(override)}', and commands use that one while it is set. Unset PIPECAT_ORG, "
+        f"or set PIPECAT_ORG={org.name}, to use {org.name}."
+    )
+
+
 def _choose_org_hint(what: str) -> str:
     """How to choose an organization: `organizations select` stores the choice
     for the credentials file's sign-in, so a PIPECAT_TOKEN user sets PIPECAT_ORG."""
@@ -700,9 +720,11 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
     The API creates an organization every time onboarding is asked, whatever
     the account has, so this check is what makes a second run safe: a retry
     after an answer was lost, when the first run may have created one. Such a
-    retry still finishes what it safely can: with no active organization stored
-    and exactly one to choose, that one becomes active. A trial code is never
-    redeemed here; the billing page is where to redeem it.
+    retry still finishes what it safely can: when the account has exactly one
+    organization and the active one is not it (none is stored, or the one
+    stored is another account's, left from an earlier sign-in), that one
+    becomes active. A trial code is never redeemed here; the billing page is
+    where to redeem it.
     """
     try:
         with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
@@ -712,14 +734,27 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
     if not organizations:
         return
 
-    active_name = config.get("org")
+    # For the stored sign-in, the file's active organization is what this may
+    # change. Commands read PIPECAT_ORG first: when it names another organization
+    # than the file's, that is reported beside it, and when the file names none
+    # of the account's, the one PIPECAT_ORG names is reported as active. A token
+    # from PIPECAT_TOKEN has nothing stored for it, so what counts is what
+    # commands would use.
+    if API.uses_stored_sign_in():
+        active_name = config.get("org", use_env=False)
+    else:
+        active_name = config.get("org")
     active_set = False
     not_stored = False
-    if active_name is None and len(organizations) == 1:
+    if len(organizations) == 1 and active_name not in {o.name for o in organizations}:
         active_name = organizations[0].name
         active_set = _store_active_org(organizations[0])
         not_stored = not active_set
     active = next((o for o in organizations if o.name == active_name), None)
+    if active is None:
+        env_name = os.environ.get("PIPECAT_ORG")
+        active = next((o for o in organizations if o.name == env_name), None)
+    override = _org_env_override(active) if active and not not_stored else None
     dashboard_host = config.get("dashboard_host")
     link = billing_link(active.name, None, dashboard_host) if active else None
 
@@ -728,10 +763,12 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
         f"Your account already belongs to an organization: {names}. "
         "Onboarding sets up a first organization only."
     ]
-    if active and active_set:
-        lines.append(f"{_org_label(active)} is now your active organization.")
-    elif active and not_stored:
+    if active and not_stored:
         lines.append(_active_org_not_stored(active, _org_label(active)))
+    elif active and override:
+        lines.append(_active_org_overridden(active, override, _org_label(active)))
+    elif active and active_set:
+        lines.append(f"{_org_label(active)} is now your active organization.")
     elif active is None:
         lines.append(f"[dim]{_choose_org_hint('the active one')}[/dim]")
     trial = None
@@ -747,6 +784,7 @@ async def _refuse_if_account_has_organization(trial_code: str | None = None) -> 
         organizations=[o.to_json() for o in organizations],
         active_organization=active.to_json() if active else None,
         active_organization_set=active_set,
+        pipecat_org_override=override,
         trial_code=trial.to_json() if trial else None,
         billing_url=link,
     )
@@ -800,11 +838,87 @@ async def _create_or_join(
         raise typer.Exit(1)
 
 
-async def _list_after_onboarding() -> list[OrganizationRef]:
+async def _list_after_onboarding() -> tuple[list[OrganizationRef], AccountLookupError | None]:
+    """The account's organizations, and the error when they could not be read.
+    An empty list is evidence only when the error is None."""
     try:
-        return await list_account_organizations(API)
-    except AccountLookupError:
-        return []
+        return await list_account_organizations(API), None
+    except AccountLookupError as e:
+        return [], e
+
+
+def _created_organization(
+    listed: list[OrganizationRef], org_name: str | None
+) -> OrganizationRef | None:
+    """Which listed organization this run created, or None when the list does
+    not settle it. The API gives a new organization the ID it was sent, so with
+    one sent only that ID counts. Without one the API generated it, and since
+    the account had none before, its only organization is the new one."""
+    if org_name is not None:
+        return next((o for o in listed if o.name == org_name), None)
+    return listed[0] if len(listed) == 1 else None
+
+
+def _fail_organization_unknown(
+    created: bool,
+    listed: list[OrganizationRef],
+    lookup_error: AccountLookupError | None,
+    trial_code: str | None,
+    invitation_gone: bool,
+) -> NoReturn:
+    """The request succeeded, but which organization it set up can't be told.
+    Nothing is stored as active and no trial code is redeemed: either could
+    land on an organization this run did not set up.
+
+    An invitation's organization is reported gone only on evidence: an answer
+    whose organization is null, which the API sends when none of the invited
+    organizations exists, or an account that lists none. A list that could not
+    be read is no such evidence."""
+    hint = _choose_org_hint("it")
+    if created:
+        lead = "Your organization was set up, but the answer did not name it"
+    else:
+        lead = (
+            "Your account joined an organization through a pending invitation, but the "
+            "answer did not name it"
+        )
+    if not created and (invitation_gone or lookup_error is None):
+        lines = [
+            "Your account was invited to an organization that no longer exists, so no "
+            "organization was set up. Ask for a new invitation."
+        ]
+    elif lookup_error is not None:
+        lines = [
+            f"{lead}, and your organizations could not be listed{_lookup_detail(lookup_error)}",
+            hint,
+        ]
+    elif not listed:
+        lines = [
+            f"{lead}, and your account lists no organization yet. Run "
+            f"[bold]{PIPECAT_CLI_NAME} organizations list[/bold] in a minute to check again."
+        ]
+    else:
+        lines = [f"{lead}, and your organizations do not show which one it is. {hint}"]
+    trial = None
+    if trial_code:
+        # A joined organization was set up by someone else: never one to redeem on.
+        reason = "organization_unknown" if created else "joined_existing_organization"
+        trial = TrialCodeResult(False, reason)
+    if trial and created:
+        host = config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
+        lines.append(
+            "The trial code was not redeemed. Redeem it on the organization's billing page "
+            f"in the dashboard:\n{escape(host)}"
+        )
+    elif trial:
+        lines.append("The trial code was not redeemed.")
+    _fail(
+        "\n".join(lines),
+        "organization_unknown",
+        # Null when the account's organizations could not be listed.
+        organizations=None if lookup_error else [o.to_json() for o in listed],
+        trial_code=trial.to_json() if trial else None,
+    )
 
 
 async def _onboard_account(
@@ -833,15 +947,18 @@ async def _onboard_account(
     created = outcome == "created"
     named = OrganizationRef.from_api(data.get("organization"))
     joined: list[OrganizationRef] = []
+    listed: list[OrganizationRef] = []
+    lookup_error: AccountLookupError | None = None
     if created:
         organization = named
         if organization is None:
-            listed = await _list_after_onboarding()
-            organization = listed[0] if listed else None
+            listed, lookup_error = await _list_after_onboarding()
+            organization = _created_organization(listed, org_name)
     else:
         # The account had no organization before, so every one it has now was
         # joined through an invitation. The answer names only one of them.
-        joined = await _list_after_onboarding()
+        listed, lookup_error = await _list_after_onboarding()
+        joined = list(listed)
         if named and named.name not in {o.name for o in joined}:
             joined.insert(0, named)
         organization = named or (joined[0] if joined else None)
@@ -850,17 +967,8 @@ async def _onboard_account(
             joined.sort(key=lambda o: o.name != primary)
 
     if organization is None:
-        if created:
-            message = (
-                "Your organization was set up, but the answer did not name it. "
-                + _choose_org_hint("it")
-            )
-        else:
-            message = (
-                "Your account was invited to an organization that no longer exists, so "
-                "no organization was set up. Ask for a new invitation."
-            )
-        _fail(message, "organization_unknown")
+        invitation_gone = "organization" in data and data["organization"] is None
+        _fail_organization_unknown(created, listed, lookup_error, trial_code, invitation_gone)
 
     active_set = _store_active_org(organization)
 
@@ -880,6 +988,7 @@ async def _onboard_account(
         unused_org_name=org_name if not created else None,
         unused_display_name=display_name if not created else None,
         active_organization_set=active_set,
+        pipecat_org_override=_org_env_override(organization) if active_set else None,
         **await _billing_for(organization),
     )
 
@@ -904,17 +1013,15 @@ async def _onboarding_outcome_unknown(
         "The request to set up your organization was answered, but the answer could not be read"
     )
     retry = (
-        f"Run [bold]{ONBOARD_COMMAND}[/bold] again: it checks first, and makes the "
-        "organization your active one if it was created."
+        f"Run [bold]{ONBOARD_COMMAND}[/bold] again: it checks first, and if the organization "
+        "was created and is your only one, makes it your active one."
     )
     try:
         with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
             organizations = await list_account_organizations(API)
     except AccountLookupError as e:
-        message = e.error.get("error") if isinstance(e.error, dict) else None
-        detail = f": {escape(str(message).rstrip('.'))}." if message else "."
         _fail(
-            f"{unknown}, and your organizations could not be listed{detail}\n{retry}",
+            f"{unknown}, and your organizations could not be listed{_lookup_detail(e)}\n{retry}",
             "outcome_unknown",
         )
     if not organizations:
@@ -928,6 +1035,7 @@ async def _onboarding_outcome_unknown(
         other_organizations=[o for o in organizations if o.name != organization.name],
         trial_code=TrialCodeResult(False, "outcome_unknown") if trial_code else None,
         active_organization_set=active_set,
+        pipecat_org_override=_org_env_override(organization) if active_set else None,
         **await _billing_for(organization),
     )
 
@@ -978,18 +1086,22 @@ def _billing_lines(outcome: OnboardOutcome) -> str:
 
 def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
     org = outcome.organization
+    override = outcome.pipecat_org_override
     if console.json_output:
         console.output_json(outcome.to_json())
+        # The words go to stderr in json mode, beside the object's keys.
         if not outcome.active_organization_set:
-            # The words go to stderr in json mode, beside the object's flag.
             console.print(_active_org_not_stored(org, _org_label(org)))
+        elif override:
+            console.print(_active_org_overridden(org, override, _org_label(org)))
         return
 
-    active = (
-        "It is now your active organization."
-        if outcome.active_organization_set
-        else _active_org_not_stored(org)
-    )
+    if not outcome.active_organization_set:
+        active = _active_org_not_stored(org)
+    elif override:
+        active = _active_org_overridden(org, override)
+    else:
+        active = "It is now your active organization."
     lines = []
     if outcome.outcome == "created":
         lines.append(f"Created organization {_org_label(org)}. {active}")
