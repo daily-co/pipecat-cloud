@@ -45,6 +45,9 @@ from pipecatcloud.cli.entry_point import entrypoint_cli_typer
 
 runner = CliRunner()
 
+# Where a token refresh is sent. The fake API here has no OAuth config to discover.
+REFRESH_ENDPOINT = auth.RefreshEndpoint("https://auth.example.com/token", "c")
+
 ORGS = "/v1/organizations"
 USERS = "/v1/users"
 ONBOARDING = "/v1/onboarding"
@@ -1190,10 +1193,12 @@ class TestLoginWait:
         assert auth.LOGIN_TIMEOUT_SECONDS == 600
 
     def _sign_in_without_answer(self, monkeypatch, result_after: float | None):
-        async def start_callback_server():
+        async def start_callback_server(**_kwargs):
             future = asyncio.get_running_loop().create_future()
             if result_after is not None:
-                asyncio.get_running_loop().call_later(result_after, future.set_result, (None, None))
+                asyncio.get_running_loop().call_later(
+                    result_after, future.set_result, (None, None, "access_denied")
+                )
             runner_ = MagicMock()
             runner_.cleanup = AsyncMock()
             return runner_, 8400, future
@@ -1774,9 +1779,15 @@ class TestRequiresLoginResolvesTheOrganization:
         api_server.route("GET", "/v1/organizations/acme/secrets", (200, {"sets": []}))
         refreshed = {"access_token": "fresh-token", "refresh_token": "r2", "expires_in": 3600}
 
-        with patch(
-            "pipecatcloud.cli.commands.auth.refresh_access_token",
-            new=AsyncMock(return_value=refreshed),
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth.discover_refresh_endpoint",
+                new=AsyncMock(return_value=REFRESH_ENDPOINT),
+            ),
+            patch(
+                "pipecatcloud.cli.commands.auth.refresh_access_token",
+                new=AsyncMock(return_value=refreshed),
+            ),
         ):
             result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
 
@@ -1838,10 +1849,16 @@ class TestAnExplicitTokenIsNeverRefreshed:
         api_server.route("GET", ORGS, org_list())
         refreshed = {"access_token": "fresh-token", "refresh_token": "r2", "expires_in": 3600}
 
-        with patch(
-            "pipecatcloud.cli.commands.auth.refresh_access_token",
-            new=AsyncMock(return_value=refreshed),
-        ) as refresh:
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth.discover_refresh_endpoint",
+                new=AsyncMock(return_value=REFRESH_ENDPOINT),
+            ),
+            patch(
+                "pipecatcloud.cli.commands.auth.refresh_access_token",
+                new=AsyncMock(return_value=refreshed),
+            ) as refresh,
+        ):
             runner.invoke(entrypoint_cli_typer, ["--output", "plain", "secrets", "list"])
 
         refresh.assert_awaited_once()

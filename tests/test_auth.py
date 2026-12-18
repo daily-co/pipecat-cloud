@@ -55,58 +55,133 @@ class TestPKCE:
 # ---- Callback server ----
 
 
+EXPECTED_STATE = "expected-state-123"
+
+
+async def _request(port, query="", path="/oauth_callback", method="GET", host=None):
+    """The status of one request to the callback server."""
+    import aiohttp
+
+    headers = {"Host": host} if host else None
+    async with aiohttp.ClientSession() as session:
+        async with session.request(
+            method, f"http://127.0.0.1:{port}{path}{query}", headers=headers
+        ) as response:
+            await response.read()
+            return response.status
+
+
 class TestCallbackServer:
     """Test the localhost OAuth callback server edge cases."""
 
     @pytest.mark.asyncio
     async def test_callback_error_sets_none_result(self):
-        """OAuth error in callback should resolve the future with (None, None)."""
-        runner, port, result_future = await _start_callback_server()
+        """An OAuth error with this login's state resolves the future with no code,
+        the state and the error code."""
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
         try:
-            async with __import__("aiohttp").ClientSession() as session:
-                await session.get(f"http://127.0.0.1:{port}/oauth_callback?error=access_denied")
-            code, state = result_future.result()
+            await _request(port, f"?error=access_denied&state={EXPECTED_STATE}")
+            code, state, error = result_future.result()
             assert code is None
-            assert state is None
+            assert state == EXPECTED_STATE
+            assert error == "access_denied"
         finally:
             await runner.cleanup()
 
     @pytest.mark.asyncio
     async def test_callback_missing_code_returns_none_code(self):
         """Callback with no code or error should return (None, state)."""
-        runner, port, result_future = await _start_callback_server()
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
         try:
-            async with __import__("aiohttp").ClientSession() as session:
-                await session.get(f"http://127.0.0.1:{port}/oauth_callback?state=test-state")
-            code, state = result_future.result()
+            await _request(port, f"?state={EXPECTED_STATE}")
+            code, state, error = result_future.result()
             # code is None because query param "code" is absent
             assert code is None
-            assert state == "test-state"
+            assert state == EXPECTED_STATE
+            assert error is None
         finally:
             await runner.cleanup()
 
     @pytest.mark.asyncio
     async def test_callback_success_returns_code_and_state(self):
         """Successful callback should return the code and state."""
-        runner, port, result_future = await _start_callback_server()
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
         try:
-            async with __import__("aiohttp").ClientSession() as session:
-                await session.get(
-                    f"http://127.0.0.1:{port}/oauth_callback?code=auth-code-123&state=state-456"
-                )
-            code, state = result_future.result()
+            assert await _request(port, f"?code=auth-code-123&state={EXPECTED_STATE}") == 200
+            code, state, error = result_future.result()
             assert code == "auth-code-123"
-            assert state == "state-456"
+            assert state == EXPECTED_STATE
+            assert error is None
         finally:
             await runner.cleanup()
 
     @pytest.mark.asyncio
     async def test_callback_timeout(self):
         """The future should raise TimeoutError if no callback arrives."""
-        runner, _port, result_future = await _start_callback_server()
+        runner, _port, result_future = await _start_callback_server(EXPECTED_STATE)
         try:
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(result_future, timeout=0.1)
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "",
+            "?code=auth-code-123",
+            "?code=auth-code-123&state=another-state",
+            "?state=",
+            "?error=access_denied",
+            "?error=access_denied&state=another-state",
+        ],
+        ids=[
+            "nothing",
+            "no-state",
+            "wrong-state",
+            "empty-state",
+            "error-only",
+            "error-wrong-state",
+        ],
+    )
+    async def test_a_callback_without_this_logins_state_is_refused(self, query):
+        """RFC 8252 section 8.9: only the login's own state ends it. Anything else is
+        refused, and the login keeps waiting for its own browser."""
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
+        try:
+            assert await _request(port, query) == 400
+            assert not result_future.done()
+            assert await _request(port, f"?code=auth-code-123&state={EXPECTED_STATE}") == 200
+            assert result_future.result() == ("auth-code-123", EXPECTED_STATE, None)
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, path",
+        [("HEAD", "/oauth_callback"), ("POST", "/oauth_callback"), ("GET", "/other")],
+    )
+    async def test_another_method_or_path_is_not_found(self, method, path):
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
+        try:
+            query = f"?code=auth-code-123&state={EXPECTED_STATE}"
+            assert await _request(port, query, path=path, method=method) == 404
+            assert not result_future.done()
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_a_request_for_another_host_name_is_refused(self):
+        """A page that reaches the port through DNS rebinding names its own host."""
+        runner, port, result_future = await _start_callback_server(EXPECTED_STATE)
+        try:
+            query = f"?code=auth-code-123&state={EXPECTED_STATE}"
+            for host in (f"attacker.example:{port}", "127.0.0.1", f"127.0.0.1:{port + 1}"):
+                assert await _request(port, query, host=host) == 400
+            assert not result_future.done()
+            assert await _request(port, query, host=f"LOCALHOST:{port}") == 200
+            assert result_future.result() == ("auth-code-123", EXPECTED_STATE, None)
         finally:
             await runner.cleanup()
 

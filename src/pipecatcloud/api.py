@@ -67,6 +67,19 @@ TELEPHONY_NUMBERS_CAPABILITY = "telephony-numbers"
 _NEVER_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError, aiohttp.InvalidURL)
 
 
+# The longest a token refresh waits to learn where to send the refresh token (the
+# API server's OAuth config, then the provider's discovery document). It is found
+# before the refresh lock is taken, so this delays only the command waiting.
+REFRESH_DISCOVERY_TIMEOUT_SECONDS = 15.0
+
+
+def _expires_soon(expires_at) -> bool:
+    """Whether a stored token's expiry has come, or comes within the minute: it
+    is refreshed that early so it doesn't expire during a request. False without
+    an expiry (a token that isn't a browser sign-in's)."""
+    return expires_at is not None and time.time() > float(expires_at) - 60
+
+
 def _parse_retry_after(value: str | None) -> int | None:
     """Seconds from a `Retry-After` header, or None when absent, negative, or not
     a whole number of seconds (the HTTP-date form is not honoured). A value above
@@ -156,11 +169,7 @@ class _API:
 
         from pipecatcloud.cli.config import config as cli_config
 
-        expires_at = cli_config.get("token_expires_at", use_env=False)
-        if expires_at is None:
-            return False
-        # Refresh 60 seconds before actual expiry to avoid race conditions
-        return time.time() > (float(expires_at) - 60)
+        return _expires_soon(cli_config.get("token_expires_at", use_env=False))
 
     async def _refresh_oauth_token(self) -> str | None:
         """Refresh the OAuth access token using the stored refresh token.
@@ -169,31 +178,115 @@ class _API:
         instance. Returns the new access token, or None if refresh failed
         (in which case the request will proceed with the expired token and
         the server will return 401, prompting re-login).
+
+        It holds `pending_login.refresh_lock` from reading the credentials to
+        storing the new token, so commands refreshing at once send the refresh
+        token once: the others use the token the first stored. A token another
+        command stored before this one began to refresh is used at once, with no
+        lock and no request.
         """
         # Inline import: auth.py → cli/api.py → api.py creates a circular
         # dependency at module load time. Importing here (at call time)
         # breaks the cycle.
-        from pipecatcloud.cli.commands.auth import refresh_access_token
+        from pipecatcloud._utils.pending_login import REFRESH_TIMEOUT_SECONDS, refresh_lock
+        from pipecatcloud.cli.commands.auth import (
+            discover_refresh_endpoint,
+            refresh_access_token,
+        )
         from pipecatcloud.cli.config import config as cli_config
-        from pipecatcloud.cli.config import update_user_config
+        from pipecatcloud.cli.config import reload_user_config
 
         refresh_token = cli_config.get("refresh_token", use_env=False)
         if not refresh_token:
             return None
 
-        tokens = await refresh_access_token(refresh_token)
-        if not tokens:
+        # Another command may have renewed the sign-in since this one read it: its
+        # token is then used with no request and no lock. This command read an
+        # expiry that was due, so only a write can have made the stored one fresh,
+        # whether or not the provider rotated the refresh token. The credentials
+        # file is replaced whole by a rename, so it reads whole without the lock.
+        reload_user_config()
+        if not _expires_soon(cli_config.get("token_expires_at", use_env=False)):
+            logger.debug("The stored sign-in was renewed by another command; using it")
+            return self._use_stored_token()
+
+        # Where to send it, found before the lock: that needs none, so no other
+        # command waits on it, and it takes none of the token request's time.
+        # Without it this command can't refresh, but can still use a token another
+        # command stored.
+        endpoint = None
+        try:
+            async with asyncio.timeout(REFRESH_DISCOVERY_TIMEOUT_SECONDS):
+                endpoint = await discover_refresh_endpoint()
+        except TimeoutError:
+            logger.debug("Token refresh config fetch timed out")
+
+        # One command at a time, whether or not a login waits in the background:
+        # a provider that rotates refresh tokens can revoke the sign-in when the
+        # same one is sent twice.
+        async with refresh_lock():
+            # Another command may have refreshed the sign-in, or stored a new one,
+            # while this one waited for the lock.
+            reload_user_config()
+            stored_refresh = cli_config.get("refresh_token", use_env=False)
+            if not _expires_soon(cli_config.get("token_expires_at", use_env=False)):
+                logger.debug("The stored sign-in was renewed before this refresh; using it")
+                return self._use_stored_token()
+            if stored_refresh != refresh_token:
+                # Changed, and expiring as well (another command refreshed it long
+                # ago, say): refresh what is stored. Without a refresh token (a
+                # Personal Access Token), it is used as it is.
+                if not stored_refresh:
+                    return self._use_stored_token()
+                refresh_token = stored_refresh
+            if endpoint is None:
+                return None
+            # Only the token request, bounded on its own: other commands wait for
+            # it, and a request's own timeout allows minutes. Its answer can carry
+            # the only copy of a rotated refresh token, so nothing else shares the
+            # bound.
+            try:
+                async with asyncio.timeout(REFRESH_TIMEOUT_SECONDS):
+                    tokens = await refresh_access_token(refresh_token, endpoint)
+            except TimeoutError:
+                logger.debug("Token refresh timed out")
+                return None
+            if not tokens:
+                return None
+            return self._store_refreshed(tokens, refresh_token)
+
+    def _use_stored_token(self) -> str | None:
+        """Carry on with the stored sign-in's token, one another command stored."""
+        from pipecatcloud.cli.config import config as cli_config
+
+        stored = cli_config.get("token", use_env=False)
+        if not stored:
             return None
+        self.token = stored
+        return stored
+
+    def _store_refreshed(self, tokens: dict, refresh_token: str) -> str | None:
+        from pipecatcloud._utils.pending_login import credentials_lock
+        from pipecatcloud.cli.config import config as cli_config
+        from pipecatcloud.cli.config import reload_user_config, update_user_config
 
         new_token = tokens["access_token"]
         new_refresh = tokens.get("refresh_token", refresh_token)
         expires_at = time.time() + tokens.get("expires_in", 86400)
 
-        update_user_config(
-            token=new_token,
-            refresh_token=new_refresh,
-            token_expires_at=expires_at,
-        )
+        # Store it only if the sign-in it refreshed is still the stored one. One
+        # stored meanwhile (`auth login`, or a login finishing in the background)
+        # is newer, perhaps another account's: keep it, and use its token.
+        with credentials_lock():
+            reload_user_config()
+            if cli_config.get("refresh_token", use_env=False) != refresh_token:
+                logger.debug("A newer sign-in was stored during the token refresh; using it")
+                return self._use_stored_token()
+            update_user_config(
+                token=new_token,
+                refresh_token=new_refresh,
+                token_expires_at=expires_at,
+            )
         self.token = new_token
         return new_token
 
