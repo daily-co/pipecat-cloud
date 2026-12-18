@@ -152,17 +152,34 @@ def update_user_config(
     refresh_token: str | None = None,
     token_expires_at: float | None = None,
     clear_active_org: bool = False,
-):
-    """Write the given values to the credentials file.
+    org_section: str | None = None,
+    only_for_token: str | None = None,
+    or_refresh_token: str | None = None,
+) -> bool:
+    """Write the given values to the credentials file, and say whether they were.
 
     `clear_active_org` removes the active organization, for a sign-in whose
     account has none yet: an organization left from an earlier sign-in may
     belong to another account. Each organization's own section stays.
+
+    `org_section` names the organization whose section takes `additional_data`
+    when no `active_org` is given, leaving the active organization as it is.
+
+    `only_for_token` writes nothing, and returns False, unless the file's token is
+    that one: what goes beside a sign-in belongs to its account, and the file may
+    hold another sign-in by now. It is checked in the same read of the file that
+    the write starts from. `or_refresh_token` also accepts the file holding that
+    refresh token: the same sign-in, its token refreshed since. Every sign-in
+    stored replaces the refresh token, so another account's never holds it.
     """
     global user_config
 
     # Load the existing toml (if it exists)
     existing_config = _read_user_config()
+
+    if only_for_token is not None and existing_config.get("token") != only_for_token:
+        if not or_refresh_token or existing_config.get("refresh_token") != or_refresh_token:
+            return False
 
     # Only update top level token if provided
     if token:
@@ -182,6 +199,8 @@ def update_user_config(
             existing_config[active_org] = {}
         if additional_data:
             existing_config[active_org].update(additional_data)
+    elif org_section and additional_data:
+        existing_config.setdefault(org_section, {}).update(additional_data)
     elif additional_data:
         raise ValueError("Attempt to store additional data without specifying organization")
 
@@ -190,6 +209,7 @@ def update_user_config(
         # Update in-memory config so subsequent reads (e.g. after token refresh)
         # see the new values without re-reading from disk
         user_config = existing_config
+        return True
     except PermissionError:
         raise ConfigError(f"Permission denied when writing to {user_config_path}")
     except FileNotFoundError:
@@ -223,10 +243,14 @@ class ConfigCLI(Config):
 
         Will check (in decreasing order of priority):
         1. Any environment variable of the form PIPECAT_FOO_BAR (when use_env is True)
-        2. Settings in the user's .toml configuration file
+        2. Settings in the user's .toml configuration file: its top level, then the
+           section of the organization `profile_org` names
         3. The default value of the setting
         """
-        org_profile = user_config.get(user_config.get("org", ""), {}) if user_config else {}
+        name = self.profile_org(use_env)
+        org_profile = user_config.get(name, {}) if user_config and name else {}
+        if not isinstance(org_profile, dict):
+            org_profile = {}
 
         s = _CLI_SETTINGS[key]
         env_var_key = "PIPECAT_" + key.upper()
@@ -242,6 +266,14 @@ class ConfigCLI(Config):
             return s.default
         else:
             return default
+
+    def profile_org(self, use_env: bool = True) -> str | None:
+        """The organization whose section of the credentials file `get` reads: the
+        one commands use, PIPECAT_ORG ahead of the file's active organization. What
+        a section keeps, such as a default API key, is for that organization alone."""
+        if use_env and "PIPECAT_ORG" in os.environ:
+            return os.environ["PIPECAT_ORG"] or None
+        return user_config.get("org") if user_config else None
 
 
 config = ConfigCLI(_CLI_SETTINGS)

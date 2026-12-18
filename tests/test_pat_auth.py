@@ -50,22 +50,17 @@ class TestAPIPATDetection:
         """PAT tokens should never be considered expired (no OAuth refresh)."""
         assert pat_client._is_token_expired() is False
 
-    @patch("pipecatcloud.api.config")
-    def test_oauth_token_checks_expiry(self, mock_config, oauth_client):
+    def test_oauth_token_checks_expiry(self, oauth_client):
         """OAuth tokens should still check expiry normally."""
-        # Simulate expired token
-        mock_config.get.return_value = "0"  # epoch 0 = long expired
-        # _is_token_expired imports cli config lazily, mock that too
-        with patch("pipecatcloud.api.time") as mock_time:
-            mock_time.time.return_value = 9999999999
-            # Need to mock the lazy import of cli config
-            with patch.dict("sys.modules", {"pipecatcloud.cli.config": MagicMock()}):
-                from pipecatcloud.cli import config as cli_config_mod
-
-                cli_config_mod.config = MagicMock()
-                cli_config_mod.config.get.return_value = 0  # expired
-                # The method does a lazy import, so we patch at that level
-                assert oauth_client._is_pat() is False
+        # The stored sign-in, its expiry long past. Patched where the method's lazy
+        # import finds it, and put back after: other tests read the real one.
+        stored = {"token": oauth_client.token, "token_expires_at": 0}
+        with patch("pipecatcloud.cli.config.config") as cli_config:
+            cli_config.get.side_effect = lambda key, default=None, use_env=True: stored.get(
+                key, default
+            )
+            assert oauth_client._is_pat() is False
+            assert oauth_client._is_token_expired() is True
 
     @pytest.mark.asyncio
     async def test_pat_skips_refresh_in_base_request(self, pat_client):
@@ -143,6 +138,63 @@ class TestUsePATCommand:
 
             # Should show success
             mock_console.success.assert_called_once()
+
+    async def _use_pat_with_env_token(
+        self, monkeypatch, env_token: str | None, env_org: str | None = None
+    ) -> str:
+        """Run use-pat with PIPECAT_TOKEN and PIPECAT_ORG as given (None: unset);
+        returns the success message."""
+        from pipecatcloud.cli.commands.auth import _use_pat_impl
+
+        for name, value in (("PIPECAT_TOKEN", env_token), ("PIPECAT_ORG", env_org)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth._get_account_org",
+                new=AsyncMock(return_value=("my-org", "My Organization")),
+            ),
+            patch("pipecatcloud.cli.commands.auth.update_user_config") as mock_update,
+            patch("pipecatcloud.cli.commands.auth.console") as mock_console,
+            patch("pipecatcloud.cli.commands.auth.config", {"org": None}),
+        ):
+            await _use_pat_impl("pcc_pat_60ee796dc5bade735a3b0ef1b5730618")
+
+        mock_update.assert_called_once()
+        return str(mock_console.success.call_args)
+
+    @pytest.mark.asyncio
+    async def test_use_pat_with_pipecat_token_set_says_the_variable_stays_in_use(self, monkeypatch):
+        """The token is stored, but commands in this shell keep using PIPECAT_TOKEN."""
+        message = await self._use_pat_with_env_token(monkeypatch, "pcc_pat_another_account")
+
+        assert (
+            "PIPECAT_TOKEN is set, so commands in this shell keep using it, not this "
+            "Personal Access Token, until you unset it."
+        ) in message
+
+    @pytest.mark.asyncio
+    async def test_use_pat_of_the_token_already_in_pipecat_token_says_nothing_of_it(
+        self, monkeypatch
+    ):
+        message = await self._use_pat_with_env_token(
+            monkeypatch, "pcc_pat_60ee796dc5bade735a3b0ef1b5730618"
+        )
+
+        assert "PIPECAT_TOKEN" not in message
+
+    @pytest.mark.asyncio
+    async def test_use_pat_with_pipecat_org_naming_another_says_it_wins(self, monkeypatch):
+        """The organization is stored, but commands in this shell use PIPECAT_ORG's."""
+        message = await self._use_pat_with_env_token(monkeypatch, None, env_org="elsewhere")
+
+        assert (
+            "was saved as your active organization, but PIPECAT_ORG is set to 'elsewhere'"
+        ) in message
+        assert "PIPECAT_ORG=my-org" in message
+        assert "Active organization:" not in message
 
     @pytest.mark.asyncio
     async def test_use_pat_handles_invalid_token(self):

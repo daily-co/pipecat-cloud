@@ -129,8 +129,14 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         path = self.path.split("?", 1)[0]
+        is_json = self.headers.get("Content-Type", "").startswith("application/json")
         fake.requests.append(
-            {"method": self.command, "path": path, "auth": self.headers.get("Authorization")}
+            {
+                "method": self.command,
+                "path": path,
+                "auth": self.headers.get("Authorization"),
+                "json": jsonlib.loads(body) if body and is_json else None,
+            }
         )
         if fake.on_request:
             fake.on_request(self.command, path)
@@ -486,8 +492,10 @@ class TestBackgroundLoginLifecycle:
             "expires_at",
             "opened_browser",
             "check_command",
+            "token_source",
         }
         assert started["status"] == "pending"
+        assert started["token_source"] == "stored"
         assert started["opened_browser"] is False
         assert started["check_command"] == "pipecat cloud --output json auth status"
         assert started["url"].startswith(fake.discovery["authorization_endpoint"])
@@ -551,6 +559,8 @@ class TestBackgroundLoginLifecycle:
             "billing_url": "https://pipecat.daily.co/acme/settings/billing",
             "next_command": None,
             "account_error": None,
+            "organization_source": "stored",
+            "unusable_stored_organization": None,
         }
         assert report["login"]["finished_at"].endswith("Z")
 
@@ -688,6 +698,47 @@ class TestBackgroundLoginLifecycle:
         assert state_text() is None
         assert waiters.wait_for_exit() == 0
 
+    def test_logout_revokes_the_stored_sign_in_with_its_own_token(
+        self, fake, config_file, monkeypatch
+    ):
+        # PIPECAT_TOKEN can be another account's: the stored session is revoked with
+        # the stored token, and the variable stays in use.
+        write_config(
+            config_file, 'token = "file-token"\nrefresh_token = "file-refresh"\n', monkeypatch
+        )
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        fake.route("POST", "/auth/logout", (200, {}))
+
+        result = invoke("logout", output="plain")
+
+        assert result.exit_code == 0, result.output
+        [revocation] = fake.sent("POST", "/auth/logout")
+        assert revocation["auth"] == "Bearer file-token"
+        assert revocation["json"] == {"refresh_token": "file-refresh"}
+        assert not config_file.exists()
+        assert "PIPECAT_TOKEN is still set" in result.output
+
+    def test_logout_with_only_pipecat_token_has_nothing_to_remove(
+        self, fake, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+
+        result = invoke("logout")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "not_signed_in"
+        assert "No sign-in is stored on this computer" in error["error"]
+        assert fake.sent("POST", "/auth/logout") == []
+
+    def test_logout_signed_out_writes_the_same_error_object(self, fake, config_file):
+        result = invoke("logout")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "not_signed_in"
+        assert "You are not logged in" in error["error"]
+
     @pytest.mark.parametrize(
         "at_start",
         ["", 'token = "old-token"\nrefresh_token = "old-refresh"\n'],
@@ -808,6 +859,42 @@ class TestStartingTheBackgroundLogin:
         assert "Open this link in a browser" in result.output
         assert "waits up to 10 minutes, until" in result.output
         assert "pipecat cloud auth status" in result.output
+
+    def test_says_nothing_of_pipecat_token_when_it_is_not_set(self, fake, config_file, waiters):
+        result = invoke("login", "--no-wait", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert "PIPECAT_TOKEN" not in result.output
+
+    def test_with_pipecat_token_set_it_says_the_variable_stays_in_use(
+        self, fake, config_file, waiters, monkeypatch
+    ):
+        # The background process stores the sign-in later, with no terminal to
+        # say it on; this shell is where the variable is set.
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+
+        result = invoke("login", "--no-wait", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "PIPECAT_TOKEN is set, so commands in this shell keep using it, not the sign-in "
+            "this login stores, until you unset it."
+        ) in result.output
+        assert "PIPECAT_ORG" not in result.output
+
+    def test_json_names_the_token_source_and_the_words_go_to_stderr(
+        self, fake, config_file, waiters, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        monkeypatch.setenv("PIPECAT_ORG", "env-org")
+
+        result = invoke("login", "--no-wait")
+
+        assert result.exit_code == 0, result.output
+        started = jsonlib.loads(result.stdout)
+        assert (started["status"], started["token_source"]) == ("pending", "environment")
+        assert "PIPECAT_TOKEN is set" in result.stderr
+        assert "Unset PIPECAT_ORG too" in result.stderr
 
     def test_says_when_it_opened_the_browser(self, fake, config_file, waiters, monkeypatch):
         opened = []
@@ -1518,6 +1605,8 @@ class TestAuthStatus:
             "billing_url": None,
             "next_command": "pipecat cloud auth login",
             "account_error": None,
+            "organization_source": None,
+            "unusable_stored_organization": None,
         }
         assert fake.requests == []
 
@@ -1734,6 +1823,118 @@ class TestAuthStatus:
         assert report["signed_in"] is False
         assert report["next_command"] is None
         assert "replace or unset PIPECAT_TOKEN" in plain.output
+
+    def test_the_stored_token_given_as_the_variable_is_the_stored_one(
+        self, fake, config_file, monkeypatch
+    ):
+        # As `auth login` names it: the variable holds the stored sign-in.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "browser-token")
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        fake.route("GET", billing_path("acme"), (200, READY))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["token_source"]) == (True, "stored")
+        assert "from PIPECAT_TOKEN" not in plain.output
+
+    def test_a_refused_stored_token_in_the_variable_is_not_fixed_by_logging_in(
+        self, fake, config_file, monkeypatch
+    ):
+        # A new sign-in would leave the variable holding the refused token.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "browser-token")
+        fake.route("GET", ORGS, (401, {"error": "Unauthorized", "code": "401"}))
+        fake.route("GET", USERS, (401, {"error": "Unauthorized", "code": "401"}))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["token_source"]) == (False, "stored")
+        assert report["next_command"] is None
+        assert "replace or unset PIPECAT_TOKEN" in plain.output
+
+    def test_an_empty_variable_hides_the_stored_sign_in(self, fake, config_file, monkeypatch):
+        # Commands read it ahead of the credentials file even when empty, and so
+        # send no token: logging in again doesn't change that.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "")
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["auth_method"], report["token_source"]) == (
+            False,
+            None,
+            "environment",
+        )
+        assert report["next_command"] is None
+        assert "Signed in: no. PIPECAT_TOKEN is set, but empty." in plain.output
+        assert "replace or unset PIPECAT_TOKEN" in plain.output
+        assert fake.requests == []
+
+    def _token_beside_the_files_sign_in(self, config_file, monkeypatch) -> None:
+        """PIPECAT_TOKEN set, with another sign-in and its organization in the file."""
+        write_config(config_file, 'token = "file-token"\norg = "file-org"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+
+    def test_a_token_from_the_environment_outside_the_files_organization_has_none(
+        self, fake, config_file, monkeypatch
+    ):
+        # The file's organization goes with the file's sign-in: commands would send it
+        # with the token, whose account doesn't belong to it.
+        self._token_beside_the_files_sign_in(config_file, monkeypatch)
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert report["signed_in"] is True
+        assert (report["organization"], report["organization_source"]) == (None, None)
+        assert report["unusable_stored_organization"] == "file-org"
+        assert (report["billing"], report["billing_url"]) == (None, None)
+        assert fake.sent("GET", billing_path("file-org")) == []
+        assert "Organization: none selected. Commands would use file-org" in plain.output
+        assert "set PIPECAT_ORG" in plain.output
+
+    def test_a_token_from_the_environment_in_the_files_organization_uses_it(
+        self, fake, config_file, monkeypatch
+    ):
+        self._token_beside_the_files_sign_in(config_file, monkeypatch)
+        fake.route("GET", ORGS, org_list(("acme", "Acme"), ("file-org", "Shared")))
+        fake.route("GET", billing_path("file-org"), (200, READY))
+
+        report = status_json()
+
+        assert report["organization"] == {"name": "file-org", "verbose_name": "Shared"}
+        assert report["organization_source"] == "stored"
+        assert report["unusable_stored_organization"] is None
+
+    def test_an_organization_named_by_pipecat_org_says_so(self, fake, config_file, monkeypatch):
+        self._token_beside_the_files_sign_in(config_file, monkeypatch)
+        monkeypatch.setenv("PIPECAT_ORG", "acme")
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        fake.route("GET", billing_path("acme"), (200, READY))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert report["organization"] == {"name": "acme", "verbose_name": "Acme"}
+        assert report["organization_source"] == "environment"
+        assert "Organization: Acme (acme) (from PIPECAT_ORG)" in plain.output
+
+    def test_without_an_active_organization_the_accounts_first_is_the_default(
+        self, fake, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        fake.route("GET", billing_path("acme"), (200, READY))
+
+        report = status_json()
+
+        assert report["organization"]["name"] == "acme"
+        assert report["organization_source"] == "default"
 
     def test_human_output_while_pending(self, fake, config_file, running_waiter):
         record(a_login())

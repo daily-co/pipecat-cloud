@@ -35,7 +35,6 @@ from pipecatcloud._utils import pending_login
 from pipecatcloud._utils.async_utils import synchronizer
 from pipecatcloud._utils.auth_utils import (
     ONBOARD_COMMAND,
-    _require_token,
     requires_login,
     requires_token,
 )
@@ -658,13 +657,60 @@ def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoRe
     detail = _lookup_detail(e)
     if not signed_in:
         _fail(f"Could not read your account's organizations{detail}", "organizations_unavailable")
+    stored_token = config.get("token", use_env=False)
     _fail(
-        f"Signed in, but could not read your account's organizations{detail}\n"
-        "Your sign-in is stored and your active organization is unchanged. Run "
-        f"[bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again.",
+        _with_note(
+            f"Signed in, but could not read your account's organizations{detail}\n"
+            "Your sign-in is stored and your active organization is unchanged. Run "
+            f"[bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again.",
+            _environment_token_note(stored_token),
+        ),
         "unauthorized" if e.unauthorized else "organizations_unavailable",
-        outside={"signed_in": True},
+        outside=_signed_in_json(stored_token),
     )
+
+
+def _environment_token_in_use(stored_token: str | None) -> bool:
+    """Whether commands take another token than the sign-in stored, or about to be
+    stored: one given as PIPECAT_TOKEN, which the CLI reads ahead of the
+    credentials file, even when it is empty."""
+    token = os.environ.get("PIPECAT_TOKEN")
+    return token is not None and token != stored_token
+
+
+def _token_source(stored_token: str | None) -> str:
+    """Where commands take their token from once a login stores its sign-in, named
+    as `auth status` names it."""
+    return "environment" if _environment_token_in_use(stored_token) else "stored"
+
+
+def _signed_in_json(stored_token: str | None) -> dict:
+    """What `auth login`'s JSON says once its sign-in is stored, whatever else."""
+    return {"signed_in": True, "token_source": _token_source(stored_token)}
+
+
+def _environment_token_note(
+    stored_token: str | None, what: str = "this sign-in", stored_org: str | None = None
+) -> str | None:
+    """What to say when a sign-in is stored while PIPECAT_TOKEN is set: commands
+    keep using the variable. PIPECAT_ORG set beside it would also come ahead of the
+    active organization stored with the sign-in (`stored_org`, when known), which
+    may not belong to it; unless it names that one."""
+    if not _environment_token_in_use(stored_token):
+        return None
+    note = (
+        f"PIPECAT_TOKEN is set, so commands in this shell keep using it, not {what}, "
+        "until you unset it."
+    )
+    if "PIPECAT_ORG" in os.environ and (
+        stored_org is None or os.environ["PIPECAT_ORG"] != stored_org
+    ):
+        note += " Unset PIPECAT_ORG too: commands use its organization ahead of the stored one."
+    return note
+
+
+def _with_note(message: str, note: str | None) -> str:
+    return f"{message}\n{note}" if note else message
 
 
 async def _sign_in() -> dict:
@@ -861,6 +907,10 @@ async def _start_background_login() -> None:
     started_at = float(started["started_at"])
     expires_at = float(started["expires_at"])
     opened = _open_url(url)
+    # Said now, in the shell that started it: the background process has no
+    # terminal, and `auth status` reads the variable in whichever shell runs it.
+    # Nothing is stored yet, so any PIPECAT_TOKEN differs from what will be.
+    note = _environment_token_note(None, "the sign-in this login stores")
 
     if console.json_output:
         console.output_json(
@@ -871,8 +921,11 @@ async def _start_background_login() -> None:
                 "expires_at": _iso(expires_at),
                 "opened_browser": opened,
                 "check_command": STATUS_JSON_COMMAND,
+                "token_source": _token_source(None),
             }
         )
+        if note:
+            console.print(note)
         return
 
     if opened:
@@ -888,6 +941,8 @@ async def _start_background_login() -> None:
         f"{_minutes(LOGIN_TIMEOUT_SECONDS)}, until {_clock(expires_at)}. Check on it with:\n"
         f"  [bold]{STATUS_COMMAND}[/bold]"
     )
+    if note:
+        console.print(f"\n{note}")
 
 
 @synchronizer.create_blocking
@@ -910,6 +965,11 @@ async def login(
     # its sign-in too, to set one up with.
     with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
         sign_in = await _read_new_sign_in(tokens)
+    # The sign-in is stored whatever PIPECAT_TOKEN holds, for once it is unset.
+    # Until then commands in this shell keep using the variable, and each outcome
+    # says so.
+    token = sign_in.access_token
+    note = _environment_token_note(token)
     # A login started in the background while the browser was open would replace
     # this sign-in if its link were used: it is stopped first, under the lock that
     # orders the store with it and with a token refresh another command may make.
@@ -917,21 +977,42 @@ async def login(
         with pending_login.replacing_background_login():
             chosen = _store_sign_in(sign_in)
     except pending_login.PendingLoginError as e:
-        _fail(_could_not_stop_after_storing(e), "state_unavailable", outside={"signed_in": True})
+        _fail(
+            _with_note(_could_not_stop_after_storing(e), note),
+            "state_unavailable",
+            outside=_signed_in_json(token),
+        )
     if sign_in.lookup_error is not None:
         _fail_account_lookup(sign_in.lookup_error, signed_in=True)
 
     stored = f"[dim]Account details stored to [magenta]{user_config_path}[/magenta][/dim]"
 
     if chosen is not None:
+        # Stored as active, but PIPECAT_ORG names another, which commands use while
+        # it is set. With PIPECAT_TOKEN set too, the note says to unset both.
+        note = _environment_token_note(token, stored_org=chosen.name)
+        override = _org_env_override(chosen)
+        overridden = (
+            _active_org_overridden(chosen, override, _org_label(chosen))
+            if override and not note
+            else None
+        )
         if console.json_output:
             console.output_json(
-                {"signed_in": True, "organization": chosen.to_json(), "next_command": None}
+                {
+                    "signed_in": True,
+                    "organization": chosen.to_json(),
+                    "next_command": None,
+                    "token_source": _token_source(token),
+                    "pipecat_org_override": override,
+                }
             )
+            for words in (overridden, note):
+                if words:
+                    console.print(words)
             return
-        console.success(
-            f"Authentication successful!\nActive organization: {_org_label(chosen)}\n{stored}"
-        )
+        active = overridden or f"Active organization: {_org_label(chosen)}"
+        console.success(_with_note(f"Authentication successful!\n{active}\n{stored}", note))
         return
 
     next_command = f"{ONBOARD_COMMAND} --org-name <org-id>"
@@ -939,7 +1020,7 @@ async def login(
     # Signed in, and the account has no organization yet: a new account. At a
     # terminal, set one up now; otherwise say what to run.
     if not console.json_output and stdin_is_interactive():
-        console.success(f"Signed in.\n{stored}")
+        console.success(_with_note(f"Signed in.\n{stored}", note))
         console.print(
             "\nYour account has no organization yet. Set one up now; "
             "your agents and secrets belong to it."
@@ -949,13 +1030,26 @@ async def login(
         return
 
     if console.json_output:
-        console.output_json({"signed_in": True, "organization": None, "next_command": next_command})
+        console.output_json(
+            {
+                "signed_in": True,
+                "organization": None,
+                "next_command": next_command,
+                "token_source": _token_source(token),
+                "pipecat_org_override": None,
+            }
+        )
+        if note:
+            console.print(note)
         return
     console.success(
-        "Signed in. Your account has no organization yet. Set one up with:\n"
-        f"  [bold]{next_command}[/bold]\n"
-        "[dim]Leave out --org-name for a generated ID.[/dim]\n"
-        f"{stored}"
+        _with_note(
+            "Signed in. Your account has no organization yet. Set one up with:\n"
+            f"  [bold]{next_command}[/bold]\n"
+            "[dim]Leave out --org-name for a generated ID.[/dim]\n"
+            f"{stored}",
+            note,
+        )
     )
 
 
@@ -980,21 +1074,65 @@ def _org_label(org: OrganizationRef) -> str:
     return f"[bold]{org.name}[/bold]"
 
 
-def _store_active_org(org: OrganizationRef) -> bool:
-    """Store the organization as the active one, and say whether it was.
+def _uses_stored_sign_in() -> bool:
+    """Whether the CLI's client holds the sign-in stored in the credentials file,
+    which alone writes what the file keeps for its account."""
+    return API.uses_stored_sign_in()
 
-    Only for the sign-in stored in the credentials file. A token given as
-    PIPECAT_TOKEN can belong to another account than the file's, and its
-    organization stored there would later be sent with the file's token, which
-    the API refuses.
+
+# Why `_store_for_sign_in` wrote nothing: the token came from PIPECAT_TOKEN, or
+# the credentials file's sign-in changed while the command ran.
+NOT_STORED_ENVIRONMENT_TOKEN = "environment_token"
+NOT_STORED_SIGN_IN_CHANGED = "sign_in_changed"
+
+
+def _store_for_sign_in(**changes: Any) -> str | None:
+    """Write `changes` (`update_user_config`'s arguments) to the credentials file
+    for the stored sign-in. Returns None once written, or why nothing was.
+
+    What the file keeps beside its token belongs to that sign-in's account. A
+    token given as PIPECAT_TOKEN can be another account's, and what it chose,
+    stored there, would later be sent with the file's token. The file can also
+    change while a command waits at a prompt (a login finishing in the
+    background, `auth login` or `auth logout` in another shell), so the token is
+    compared again in the same read of the file that the write starts from, under
+    the lock that orders it with a background login. A browser sign-in's token
+    that another command refreshed meanwhile is still this sign-in: its refresh
+    token is the one this command read, unless the provider rotated it.
     """
-    if not API.uses_stored_sign_in():
-        return False
-    update_user_config(active_org=org.name)
-    return True
+    token = API.token
+    if not token or not _uses_stored_sign_in():
+        # Without the variable, the token came from the file, which has changed.
+        if "PIPECAT_TOKEN" in os.environ:
+            return NOT_STORED_ENVIRONMENT_TOKEN
+        return NOT_STORED_SIGN_IN_CHANGED
+    refresh_token = None if API._is_pat() else config.get("refresh_token", use_env=False)
+    with pending_login.credentials_lock():
+        if not update_user_config(
+            only_for_token=token, or_refresh_token=refresh_token or None, **changes
+        ):
+            return NOT_STORED_SIGN_IN_CHANGED
+    return None
 
 
-def _active_org_not_stored(org: OrganizationRef, subject: str = "It") -> str:
+def _store_active_org(org: OrganizationRef) -> str | None:
+    """Store the organization as the active one for the stored sign-in. Returns
+    None once stored, or why it wasn't (see `_store_for_sign_in`)."""
+    return _store_for_sign_in(active_org=org.name)
+
+
+def _sign_in_changed(what: str) -> str:
+    return (
+        f"{what}, because the stored sign-in changed while this command ran. Check which "
+        f"account is signed in with [bold]{STATUS_COMMAND}[/bold]."
+    )
+
+
+def _active_org_not_stored(
+    org: OrganizationRef, subject: str = "It", reason: str | None = NOT_STORED_ENVIRONMENT_TOKEN
+) -> str:
+    if reason == NOT_STORED_SIGN_IN_CHANGED:
+        return _sign_in_changed(f"{subject} was not saved as your active organization")
     return (
         f"{subject} was not saved as your active organization, because the token came from "
         f"PIPECAT_TOKEN. Set PIPECAT_ORG={org.name} to select it."
@@ -1205,7 +1343,7 @@ async def _refuse_if_account_has_organization(
     else:
         active_name = config.get("org")
     active_set = False
-    not_stored = False
+    not_stored = None
     only = organizations[0] if len(organizations) == 1 else None
     if (
         only is not None
@@ -1213,8 +1351,8 @@ async def _refuse_if_account_has_organization(
         and (org_name is None or org_name == only.name)
     ):
         active_name = organizations[0].name
-        active_set = _store_active_org(organizations[0])
-        not_stored = not active_set
+        not_stored = _store_active_org(organizations[0])
+        active_set = not_stored is None
     active = next((o for o in organizations if o.name == active_name), None)
     if active is None:
         env_name = os.environ.get("PIPECAT_ORG")
@@ -1229,7 +1367,7 @@ async def _refuse_if_account_has_organization(
         "Onboarding sets up a first organization only."
     ]
     if active and not_stored:
-        lines.append(_active_org_not_stored(active, _org_label(active)))
+        lines.append(_active_org_not_stored(active, _org_label(active), not_stored))
     elif active and override:
         lines.append(_active_org_overridden(active, override, _org_label(active)))
     elif active and active_set:
@@ -1448,7 +1586,8 @@ async def _onboard_account(
     if organization is None:
         _fail_organization_unknown(created, org_name, listed, lookup_error, trial_code, False)
 
-    active_set = _store_active_org(organization)
+    not_stored = _store_active_org(organization)
+    active_set = not_stored is None
 
     trial: TrialCodeResult | None = None
     if trial_code and created:
@@ -1466,6 +1605,7 @@ async def _onboard_account(
         unused_org_name=org_name if not created else None,
         unused_display_name=display_name if not created else None,
         active_organization_set=active_set,
+        not_stored_reason=not_stored,
         pipecat_org_override=_org_env_override(organization) if active_set else None,
         **await _billing_for(organization),
     )
@@ -1538,13 +1678,15 @@ async def _onboarding_outcome_unknown(
             organizations=[o.to_json() for o in organizations],
             trial_code=trial_json,
         )
-    active_set = _store_active_org(organization)
+    not_stored = _store_active_org(organization)
+    active_set = not_stored is None
     return OnboardOutcome(
         outcome="unknown",
         organization=organization,
         other_organizations=[o for o in organizations if o.name != organization.name],
         trial_code=trial,
         active_organization_set=active_set,
+        not_stored_reason=not_stored,
         pipecat_org_override=_org_env_override(organization) if active_set else None,
         **await _billing_for(organization),
     )
@@ -1604,13 +1746,13 @@ def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
         console.output_json(outcome.to_json())
         # The words go to stderr in json mode, beside the object's keys.
         if not outcome.active_organization_set:
-            console.print(_active_org_not_stored(org, _org_label(org)))
+            console.print(_active_org_not_stored(org, _org_label(org), outcome.not_stored_reason))
         elif override:
             console.print(_active_org_overridden(org, override, _org_label(org)))
         return
 
     if not outcome.active_organization_set:
-        active = _active_org_not_stored(org)
+        active = _active_org_not_stored(org, reason=outcome.not_stored_reason)
     elif override:
         active = _active_org_overridden(org, override)
     else:
@@ -1698,8 +1840,9 @@ class _AuthStatus:
     # Whether the CLI holds a sign-in the API accepts; None when it could not tell.
     signed_in: bool | None
     auth_method: str | None  # "oauth" (a browser sign-in) or "pat"
-    # "environment" when PIPECAT_TOKEN is set: commands use it ahead of the
-    # stored sign-in, whatever a login stores.
+    # "environment" when PIPECAT_TOKEN is set to anything but the stored token,
+    # even to nothing: commands use it ahead of the stored sign-in, whatever a
+    # login stores. None with no token at all.
     token_source: str | None
     # The organization commands act on: the active one, else the account's first.
     organization: OrganizationRef | None
@@ -1710,6 +1853,14 @@ class _AuthStatus:
     # Why `signed_in` or `has_org` is not what it seems: the API refused the
     # sign-in, or could not be asked.
     account_error: dict | None
+    # Where `organization` comes from: "environment" (PIPECAT_ORG), "stored" (the
+    # credentials file's active organization) or "default" (the account's first,
+    # which commands take when neither names one).
+    organization_source: str | None = None
+    # The credentials file's active organization, when a token given as
+    # PIPECAT_TOKEN would be sent with it and its account doesn't belong to it:
+    # no organization is selected for that token until PIPECAT_ORG names one.
+    unusable_stored_organization: str | None = None
 
     def login_json(self) -> dict:
         login = self.login
@@ -1745,6 +1896,8 @@ class _AuthStatus:
             "billing_url": self.billing_url,
             "next_command": self.next_command,
             "account_error": self.account_error,
+            "organization_source": self.organization_source,
+            "unusable_stored_organization": self.unusable_stored_organization,
         }
 
 
@@ -1768,9 +1921,11 @@ async def _read_auth_status() -> _AuthStatus:
     reload_user_config()
     token = config.get("token") or None
     API.token = token
+    # Named as `auth login` names it: "environment" while PIPECAT_TOKEN, even an
+    # empty one, keeps commands from the stored sign-in.
     token_source = None
-    if token:
-        token_source = "environment" if os.environ.get("PIPECAT_TOKEN") else "stored"
+    if token or "PIPECAT_TOKEN" in os.environ:
+        token_source = _token_source(config.get("token", use_env=False))
     is_pat = bool(token and token.startswith("pcc_pat_"))
     auth_method = None if not token else ("pat" if is_pat else "oauth")
 
@@ -1799,17 +1954,28 @@ async def _read_auth_status() -> _AuthStatus:
             signed_in = False if e.unauthorized else None
 
     organization = None
+    organization_source = None
+    unusable_stored_organization = None
     active = config.get("org")
+    active_source = "environment" if os.environ.get("PIPECAT_ORG") else "stored"
     if signed_in is not False:
         if organizations is not None:
-            if active:
-                organization = next(
-                    (o for o in organizations if o.name == active), OrganizationRef(active)
-                )
+            found = next((o for o in organizations if o.name == active), None)
+            if (
+                active
+                and found is None
+                and active_source == "stored"
+                and not _uses_stored_sign_in()
+            ):
+                # The file's organization goes with the file's sign-in. Commands
+                # would send it with this token, whose account isn't in it.
+                unusable_stored_organization = active
+            elif active:
+                organization, organization_source = found or OrganizationRef(active), active_source
             elif organizations:
-                organization = organizations[0]
+                organization, organization_source = organizations[0], "default"
         elif active:
-            organization = OrganizationRef(active)
+            organization, organization_source = OrganizationRef(active), active_source
     has_org = None if organizations is None else bool(organizations)
 
     billing = None
@@ -1823,8 +1989,9 @@ async def _read_auth_status() -> _AuthStatus:
     if login is not None and login.status in pending_login.UNFINISHED:
         pass  # The browser is the next step; `login.url` is where, once it waits.
     elif signed_in is False:
-        # A token from the environment is used whatever a login stores.
-        if token_source != "environment":
+        # A token from the environment is used whatever a login stores, even one
+        # that is the stored sign-in's: a new sign-in leaves the variable as it is.
+        if "PIPECAT_TOKEN" not in os.environ:
             # After a background login, another: a command that waits for the
             # browser would outlast the shell of whatever runs it.
             next_command = f"{LOGIN_COMMAND} --no-wait" if login is not None else LOGIN_COMMAND
@@ -1843,6 +2010,8 @@ async def _read_auth_status() -> _AuthStatus:
         billing_url=billing_url,
         next_command=next_command,
         account_error=account_error,
+        organization_source=organization_source,
+        unusable_stored_organization=unusable_stored_organization,
     )
 
 
@@ -1871,6 +2040,8 @@ def _render_auth_status(report: _AuthStatus) -> None:
         console.print(f"[bold]Signed in:[/bold] yes, with {method}{source}.")
     elif report.signed_in is False and report.token_source is None:
         console.print("[bold]Signed in:[/bold] no.")
+    elif report.signed_in is False and report.auth_method is None:
+        console.print("[bold]Signed in:[/bold] no. PIPECAT_TOKEN is set, but empty.")
     elif report.signed_in is False:
         console.print(f"[bold]Signed in:[/bold] no. The API refused {method}{source}.")
     else:
@@ -1881,7 +2052,15 @@ def _render_auth_status(report: _AuthStatus) -> None:
         if report.has_org is False:
             console.print("[bold]Organization:[/bold] none yet.")
         elif report.organization is not None:
-            console.print(f"[bold]Organization:[/bold] {_org_label(report.organization)}")
+            source = " (from PIPECAT_ORG)" if report.organization_source == "environment" else ""
+            console.print(f"[bold]Organization:[/bold] {_org_label(report.organization)}{source}")
+        elif report.unusable_stored_organization:
+            console.print(
+                "[bold]Organization:[/bold] none selected. Commands would use "
+                f"{escape(report.unusable_stored_organization)}, the credentials file's active "
+                "organization, but PIPECAT_TOKEN's account doesn't belong to it. "
+                + _choose_org_hint("one")
+            )
     if report.signed_in and report.organization is not None and report.billing_url:
         console.print(_billing_text(report.billing, report.billing_url))
 
@@ -1902,7 +2081,7 @@ def _render_auth_status(report: _AuthStatus) -> None:
         console.print(f"\n[bold]Next:[/bold] [bold]{report.next_command}[/bold]")
         if report.next_command.startswith(ONBOARD_COMMAND):
             console.print("[dim]Leave out --org-name for a generated ID.[/dim]")
-    elif report.signed_in is False and report.token_source == "environment":
+    elif report.signed_in is False and "PIPECAT_TOKEN" in os.environ:
         console.print("\n[bold]Next:[/bold] replace or unset PIPECAT_TOKEN.")
 
 
@@ -1980,25 +2159,47 @@ async def logout():
         stopped = pending_login.cancel_pending_login()
     except pending_login.PendingLoginError as e:
         stopped, not_stopped = None, e
+    # Logout acts on the sign-in stored in the credentials file, and on nothing a
+    # token given as PIPECAT_TOKEN brings: that token can be another account's,
+    # and stays in use until it is unset.
+    still_set = (
+        "PIPECAT_TOKEN is still set, so commands in this shell keep using it until you unset it."
+        if "PIPECAT_TOKEN" in os.environ
+        else None
+    )
     # A background login may have stored a sign-in since this command started.
     reload_user_config()
-    if config.get("token") is None:
+    if config.get("token", use_env=False) is None:
         if not_stopped is not None:
             _fail(_could_not_stop(not_stopped), "state_unavailable")
         if stopped is not None:
-            console.success("Stopped the login waiting in the background. No sign-in was stored.")
+            console.success(
+                _with_note(
+                    "Stopped the login waiting in the background. No sign-in was stored.",
+                    still_set,
+                )
+            )
             return
-        _require_token()
+        if still_set:
+            _fail(
+                "No sign-in is stored on this computer, so there is nothing to log out of. "
+                "Commands use PIPECAT_TOKEN until you unset it.",
+                "not_signed_in",
+            )
+        _fail(
+            f"You are not logged in. Please run `{PIPECAT_CLI_NAME} auth login` first.",
+            "not_signed_in",
+        )
     if stopped is not None:
         console.print("Stopped the login waiting in the background.")
 
-    refresh_token = config.get("refresh_token")
+    refresh_token = config.get("refresh_token", use_env=False)
     # Whether each browser sign-in's session was revoked.
     revoked: list[bool] = []
 
     # If this is an OAuth session, attempt server-side token revocation (PCC-678).
     if refresh_token:
-        revoked.append(await _revoke_session(refresh_token, config.get("token")))
+        revoked.append(await _revoke_session(refresh_token, config.get("token", use_env=False)))
 
     # A login started in the background during the revocation call is stopped under
     # the same lock as the removal, and so can't sign this computer back in. One
@@ -2009,7 +2210,7 @@ async def logout():
         try:
             with pending_login.replacing_background_login():
                 reload_user_config()
-                stored_refresh = config.get("refresh_token")
+                stored_refresh = config.get("refresh_token", use_env=False)
                 if stored_refresh and stored_refresh != refresh_token:
                     late = (stored_refresh, config.get("token", use_env=False))
                 remove_user_config()
@@ -2019,15 +2220,22 @@ async def logout():
         revoked.append(await _revoke_session(*late))
 
     if revoked and all(revoked):
-        console.success("Logged out and session revoked.")
+        console.success(_with_note("Logged out and session revoked.", still_set))
     elif revoked:
         console.success(
-            "Local credentials removed. Server-side revocation could not be confirmed.\n"
-            "[dim]The token will expire automatically within 24 hours.[/dim]"
+            _with_note(
+                "Local credentials removed. Server-side revocation could not be confirmed.\n"
+                "[dim]The token will expire automatically within 24 hours.[/dim]",
+                still_set,
+            )
         )
     else:
         console.success(
-            "User credentials for Pipecat Cloud removed. Please sign out via dashboard to fully revoke session.",
+            _with_note(
+                "User credentials for Pipecat Cloud removed. Please sign out via dashboard to "
+                "fully revoke session.",
+                still_set,
+            ),
             subtitle=f"[dim]Please visit:[/dim] {config.get('dashboard_host')}/sign-out",
         )
     if not_stopped is not None:
@@ -2075,9 +2283,22 @@ async def _use_pat_impl(token: str):
             token_expires_at=0,
         )
 
+    note = _environment_token_note(token, "this Personal Access Token")
+    # With PIPECAT_TOKEN set too, the note says to unset PIPECAT_ORG as well.
+    override = None if note else _org_env_override(OrganizationRef(account_name))
+    active = (
+        _active_org_overridden(
+            OrganizationRef(account_name), override, f"[bold]{account_name}[/bold]"
+        )
+        if override
+        else f"Active organization: [bold]{account_name}[/bold]"
+    )
     console.success(
-        f"Authenticated via PAT. Active organization: [bold]{account_name}[/bold]\n"
-        f"[dim]Credentials stored to [magenta]{user_config_path}[/magenta][/dim]"
+        _with_note(
+            f"Authenticated via PAT. {active}\n"
+            f"[dim]Credentials stored to [magenta]{user_config_path}[/magenta][/dim]",
+            note,
+        )
     )
 
 
