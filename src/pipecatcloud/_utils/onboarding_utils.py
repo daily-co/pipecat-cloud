@@ -51,6 +51,7 @@ TrialCodeReason = Literal[
     "joined_existing_organization",  # no organization was created to apply it to
     "has_organization",  # onboarding refused: the account already has one
     "outcome_unknown",  # not known whether this run created the organization
+    "organization_unknown",  # the organization set up could not be identified
     "error",  # the request failed; the code may be fine
 ]
 
@@ -310,12 +311,18 @@ class OnboardOutcome:
     # False when `organization` was not stored as the active one: the token
     # came from PIPECAT_TOKEN, not the sign-in in the credentials file.
     active_organization_set: bool = True
+    # The organization PIPECAT_ORG names, when `organization` was stored as the
+    # active one and PIPECAT_ORG is set to another: commands use PIPECAT_ORG's.
+    # Null whenever nothing was stored (`active_organization_set` false, as with
+    # PIPECAT_TOKEN), whatever PIPECAT_ORG holds.
+    pipecat_org_override: str | None = None
 
     def to_json(self) -> dict:
         return {
             "outcome": self.outcome,
             "organization": self.organization.to_json(),
             "active_organization_set": self.active_organization_set,
+            "pipecat_org_override": self.pipecat_org_override,
             "joined_organizations": [o.to_json() for o in self.joined_organizations],
             "other_organizations": [o.to_json() for o in self.other_organizations],
             "trial_code": self.trial_code.to_json() if self.trial_code else None,
