@@ -943,6 +943,7 @@ class TestLoginWithoutOrganization:
             "organization": None,
             "next_command": "pipecat cloud auth onboard --org-name <org-id>",
             "token_source": "stored",
+            "pipecat_org_override": None,
         }
 
     def test_a_new_account_the_api_has_no_record_of_yet_has_no_organization(
@@ -1070,6 +1071,7 @@ class TestLoginWithOrganization:
             "organization": {"name": "beta", "verbose_name": "Beta"},
             "next_command": None,
             "token_source": "stored",
+            "pipecat_org_override": None,
         }
         assert stored(config_file)["org"] == "beta"
 
@@ -1084,6 +1086,39 @@ class TestLoginWithOrganization:
         assert "Active organization: Acme (acme)" in result.output
         assert stored(config_file)["org"] == "acme"
         assert api_server.sent("POST", ONBOARDING) == []
+
+    def test_pipecat_org_naming_another_is_said_to_win(self, api_server, config_file, monkeypatch):
+        # The sign-in and its organization are stored, but commands in this shell
+        # use PIPECAT_ORG's while it is set.
+        monkeypatch.setenv("PIPECAT_ORG", "elsewhere")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        with sign_in():
+            plain = invoke("login")
+            json_result = invoke("login", output="json")
+
+        assert plain.exit_code == 0, plain.output
+        assert stored(config_file)["org"] == "acme"
+        assert (
+            "Acme (acme) was saved as your active organization, but PIPECAT_ORG is set to "
+            "'elsewhere'"
+        ) in plain.output
+        assert "Active organization:" not in plain.output
+        assert jsonlib.loads(json_result.stdout)["pipecat_org_override"] == "elsewhere"
+        assert "PIPECAT_ORG is set to 'elsewhere'" in json_result.stderr
+
+    def test_pipecat_org_naming_the_organization_stored_says_nothing_more(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_ORG", "beta")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme"), ("beta", "Beta")))
+
+        with sign_in():
+            result = invoke("login")
+
+        assert result.exit_code == 0, result.output
+        assert "Active organization: Beta (beta)" in result.output
+        assert "PIPECAT_ORG" not in result.output
 
     def test_says_nothing_of_pipecat_token_when_it_is_not_set(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list(("acme", "Acme")))
@@ -1137,6 +1172,7 @@ class TestLoginWithAnExplicitToken:
             "organization": {"name": "acme", "verbose_name": "Acme"},
             "next_command": None,
             "token_source": "environment",
+            "pipecat_org_override": None,
         }
         assert ENV_TOKEN_NOTE in result.stderr
         assert stored(config_file)["token"] == "new-token"

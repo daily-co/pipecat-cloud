@@ -144,12 +144,18 @@ class TestUsePATCommand:
             # Should show success
             mock_console.success.assert_called_once()
 
-    async def _use_pat_with_env_token(self, monkeypatch, env_token: str) -> str:
-        """Run use-pat with PIPECAT_TOKEN set; returns the success message."""
+    async def _use_pat_with_env_token(
+        self, monkeypatch, env_token: str | None, env_org: str | None = None
+    ) -> str:
+        """Run use-pat with PIPECAT_TOKEN and PIPECAT_ORG as given (None: unset);
+        returns the success message."""
         from pipecatcloud.cli.commands.auth import _use_pat_impl
 
-        monkeypatch.setenv("PIPECAT_TOKEN", env_token)
-        monkeypatch.delenv("PIPECAT_ORG", raising=False)
+        for name, value in (("PIPECAT_TOKEN", env_token), ("PIPECAT_ORG", env_org)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
         with (
             patch(
                 "pipecatcloud.cli.commands.auth._get_account_org",
@@ -183,6 +189,17 @@ class TestUsePATCommand:
         )
 
         assert "PIPECAT_TOKEN" not in message
+
+    @pytest.mark.asyncio
+    async def test_use_pat_with_pipecat_org_naming_another_says_it_wins(self, monkeypatch):
+        """The organization is stored, but commands in this shell use PIPECAT_ORG's."""
+        message = await self._use_pat_with_env_token(monkeypatch, None, env_org="elsewhere")
+
+        assert (
+            "was saved as your active organization, but PIPECAT_ORG is set to 'elsewhere'"
+        ) in message
+        assert "PIPECAT_ORG=my-org" in message
+        assert "Active organization:" not in message
 
     @pytest.mark.asyncio
     async def test_use_pat_handles_invalid_token(self):

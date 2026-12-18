@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import os
 import sys
 
 import questionary
@@ -14,13 +15,24 @@ from rich.markup import escape
 from rich.table import Table
 
 from pipecatcloud._utils.async_utils import synchronizer
-from pipecatcloud._utils.auth_utils import NO_ORGANIZATION_MESSAGE, requires_login
+from pipecatcloud._utils.auth_utils import (
+    NO_ORGANIZATION_MESSAGE,
+    requires_login,
+    requires_token,
+)
 from pipecatcloud._utils.console_utils import console, stdin_is_interactive
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud._utils.onboarding_utils import OrganizationRef
 from pipecatcloud.cli import PIPECAT_CLI_NAME
+from pipecatcloud.cli import config as cli_config
 from pipecatcloud.cli.api import API
-from pipecatcloud.cli.commands.auth import _org_label, _store_active_org
+from pipecatcloud.cli.commands.auth import (
+    _active_org_overridden,
+    _org_env_override,
+    _org_label,
+    _store_active_org,
+    _uses_stored_sign_in,
+)
 from pipecatcloud.cli.commands.registry_keys import registry_keys_cli
 from pipecatcloud.cli.config import (
     config,
@@ -47,7 +59,9 @@ organization_cli.add_typer(properties_cli)
     "the command shows how to set PIPECAT_ORG instead.",
 )
 @synchronizer.create_blocking
-@requires_login
+# Not `requires_login`: choosing needs no organization, and the one it would look
+# up goes into PIPECAT_ORG for this process, where it would read as the user's.
+@requires_token
 async def select(organization: str = typer.Option(None, "--organization", "-o")):
     current_org = config.get("org")
 
@@ -56,6 +70,10 @@ async def select(organization: str = typer.Option(None, "--organization", "-o"))
 
         if error:
             raise typer.Exit(1)
+
+    if not org_list:
+        console.error(NO_ORGANIZATION_MESSAGE)
+        raise typer.Exit(1)
 
     try:
         selected_org = None, None
@@ -104,19 +122,34 @@ async def select(organization: str = typer.Option(None, "--organization", "-o"))
         console.error("Unable to update user credentials. Please contact support.")
         raise typer.Exit(1)
 
+    # Saved, but PIPECAT_ORG names another, which commands use while it is set.
+    override = _org_env_override(org) if active_set else None
     if console.json_output:
-        console.output_json({"organization": org.to_json(), "active_organization_set": active_set})
+        console.output_json(
+            {
+                "organization": org.to_json(),
+                "active_organization_set": active_set,
+                "pipecat_org_override": override,
+            }
+        )
+        # The words go to stderr in json mode, beside the object's keys.
         if not active_set:
-            # The words go to stderr in json mode, beside the object's flag.
             console.print(_select_with_environment(org))
+        elif override:
+            console.print(_active_org_overridden(org, override, _org_label(org)))
         return
     if not active_set:
         console.success(_select_with_environment(org))
         return
-    console.success(
-        f"Current organization set to [bold green]{selected_org[1]} [dim]({selected_org[0]})[/dim][/bold green]\n"
-        f"[dim]Default organization updated in {user_config_path}[/dim]"
+    saved = (
+        _active_org_overridden(org, override, _org_label(org))
+        if override
+        else (
+            f"Current organization set to [bold green]{selected_org[1]} "
+            f"[dim]({selected_org[0]})[/dim][/bold green]"
+        )
     )
+    console.success(f"{saved}\n[dim]Default organization updated in {user_config_path}[/dim]")
 
 
 def _select_with_environment(org: OrganizationRef) -> str:
@@ -286,7 +319,8 @@ async def create_key(
         False,
         "--default",
         "-d",
-        help="Set the newly created key as the active / default key in local config",
+        help="Set the newly created key as the active / default key in local config. With "
+        "PIPECAT_TOKEN set, shows how to set PIPECAT_DEFAULT_PUBLIC_KEY instead",
     ),
 ):
     org = organization or config.get("org")
@@ -324,19 +358,22 @@ async def create_key(
             default=False,
         ).ask_async()
 
+    stored = False
     if make_active:
-        update_user_config(
-            active_org=org,
-            additional_data={
-                "default_public_key": data["key"],
-                "default_public_key_name": api_key_name,
-            },
-        )
+        stored = _store_default_key(org, data["key"], api_key_name)
     else:
         console.print("[dim]Bypassing using key as default")
+    # Asked for, but not stored: the token came from PIPECAT_TOKEN.
+    not_stored = (
+        _default_key_with_environment(api_key_name, data["key"])
+        if make_active and not stored
+        else None
+    )
 
     if console.json_output:
         console.output_json(data)
+        if not_stored:
+            console.print(not_stored)
         return
 
     if not console.rich_output:
@@ -344,6 +381,8 @@ async def create_key(
             ["Name", "Key", "Organization ID"],
             [(api_key_name, data["key"], org)],
         )
+        if not_stored:
+            console.print(not_stored)
         return
 
     table = Table(
@@ -364,8 +403,47 @@ async def create_key(
 
     console.success(
         table,
-        subtitle="Using as default in local config" if make_active else None,
+        subtitle="Using as default in local config" if stored else None,
     )
+    if not_stored:
+        console.print(not_stored)
+
+
+def _store_default_key(org: str | None, key: str, name: str) -> bool:
+    """Store the key as the organization's default, which also makes it the active
+    organization, and say whether it was stored.
+
+    Only for the sign-in stored in the credentials file. With a token given as
+    PIPECAT_TOKEN, `org` can be another account's, and the file's sign-in would
+    later be sent with it, which the API refuses. That token's default key lives
+    in PIPECAT_DEFAULT_PUBLIC_KEY, beside PIPECAT_TOKEN and PIPECAT_ORG.
+    """
+    if not _uses_stored_sign_in():
+        return False
+    update_user_config(
+        active_org=org,
+        additional_data={"default_public_key": key, "default_public_key_name": name},
+    )
+    return True
+
+
+def _default_key_with_environment(name: str, key: str) -> str:
+    """How to use the key as the default when the token came from PIPECAT_TOKEN."""
+    return (
+        f"API key [bold]'{escape(name)}'[/bold] was not saved as your default, because the "
+        "token came from PIPECAT_TOKEN. Set PIPECAT_DEFAULT_PUBLIC_KEY to use it:\n"
+        f"  [bold]{escape(_set_variable_line('PIPECAT_DEFAULT_PUBLIC_KEY', key))}[/bold]"
+    )
+
+
+def _default_key_section_holding(key: str) -> str | None:
+    """The organization whose section of the credentials file holds `key` as the
+    default that commands read, if one does."""
+    name = config.profile_org()
+    section = cli_config.user_config.get(name) if name else None
+    if isinstance(section, dict) and section.get("default_public_key") == key:
+        return name
+    return None
 
 
 async def _revoke_key_flow(organization: str | None) -> None:
@@ -423,11 +501,14 @@ async def _revoke_key_flow(organization: str | None) -> None:
             "This key is currently set as the default in your local config. Are you sure you want to proceed?"
         ).ask_async()
 
-        # Update config to remove default key
-
+    # Removed from the section that holds it, whatever the token: a revoked key is
+    # no one's default. The active organization stays as it is, so no other
+    # account's organization becomes the credentials file's.
+    section = _default_key_section_holding(key[1])
+    if section:
         try:
             update_user_config(
-                active_org=org,
+                org_section=section,
                 additional_data={"default_public_key_name": None, "default_public_key": None},
             )
         except Exception:
@@ -441,6 +522,11 @@ async def _revoke_key_flow(organization: str | None) -> None:
             raise typer.Exit(1)
 
     console.success(f"API key with ID: [bold]'{key[0]}'[/bold] revoked successfully.")
+    if os.environ.get("PIPECAT_DEFAULT_PUBLIC_KEY") == key[1]:
+        console.print(
+            "PIPECAT_DEFAULT_PUBLIC_KEY still holds the revoked key. Unset it, or set it to "
+            "another key."
+        )
 
 
 @keys_cli.command(name="revoke", help="Revoke an API key for an organization.")
@@ -457,7 +543,11 @@ async def revoke_key(
     await _revoke_key_flow(organization)
 
 
-@keys_cli.command(name="use", help="Set default API key for an organization in local config.")
+@keys_cli.command(
+    name="use",
+    help="Set default API key for an organization in local config. With PIPECAT_TOKEN set, "
+    "shows how to set PIPECAT_DEFAULT_PUBLIC_KEY instead.",
+)
 @synchronizer.create_blocking
 @requires_login
 async def use_key(
@@ -500,11 +590,10 @@ async def use_key(
         raise typer.Exit(1)
 
     try:
-        update_user_config(
-            active_org=org,
-            additional_data={"default_public_key": key[0], "default_public_key_name": key[1]},
-        )
-        console.success(f"API key with name: [bold]'{key[1]}'[/bold] set as default.")
+        if _store_default_key(org, key[0], key[1]):
+            console.success(f"API key with name: [bold]'{key[1]}'[/bold] set as default.")
+        else:
+            console.success(_default_key_with_environment(key[1], key[0]))
     except Exception as e:
         logger.debug(describe_exception(e))
         console.error("Unable to set default key in local config. Please contact support.")

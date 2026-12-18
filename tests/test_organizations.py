@@ -8,6 +8,7 @@ import json
 import sys
 import tomllib
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -155,9 +156,25 @@ def config_file(tmp_path, monkeypatch):
     listing = MagicMock()
     listing.organizations = AsyncMock(return_value=(ORG_LIST_PAYLOAD, None))
     monkeypatch.setattr(organizations, "API", listing)
-    monkeypatch.delenv("PIPECAT_ORG", raising=False)
+    # Set, then removed, so that PIPECAT_ORG is removed again at the end whatever
+    # the test leaves in it: `requires_login` writes the organization it looks up there.
+    monkeypatch.setenv("PIPECAT_ORG", "")
+    monkeypatch.delenv("PIPECAT_ORG")
     monkeypatch.delenv("PIPECAT_TOKEN", raising=False)
+    monkeypatch.delenv("PIPECAT_DEFAULT_PUBLIC_KEY", raising=False)
     return path
+
+
+def write_config(path: Path, text: str, monkeypatch) -> None:
+    """Replace the credentials file, and what the CLI has read of it."""
+    path.write_text(text)
+    monkeypatch.setattr(cli_config, "user_config", cli_config._read_user_config())
+
+
+def client() -> MagicMock:
+    """The client the organizations commands call, answered by the test (see
+    `config_file`)."""
+    return cast(MagicMock, organizations.API)
 
 
 def explicit_token(monkeypatch, token: str = "env-token") -> None:
@@ -170,10 +187,12 @@ def stored(path: Path) -> dict:
     return tomllib.loads(path.read_text())
 
 
-def picker(answer):
-    """A terminal whose user picks `answer` from the organizations offered."""
+def picker(answer, confirm: bool = True):
+    """A terminal whose user picks `answer` from what is offered, and answers
+    `confirm` to a question."""
     questionary = MagicMock()
     questionary.select.return_value.ask_async = AsyncMock(return_value=answer)
+    questionary.confirm.return_value.ask_async = AsyncMock(return_value=confirm)
     return (
         patch("pipecatcloud._utils.console_utils.stdin_is_interactive", return_value=True),
         patch("pipecatcloud.cli.commands.organizations.questionary", questionary),
@@ -196,6 +215,7 @@ class TestSelectWithTheStoredSignIn:
         assert json.loads(result.stdout) == {
             "organization": {"name": "gradientbang", "verbose_name": "Gradient Bang"},
             "active_organization_set": True,
+            "pipecat_org_override": None,
         }
         assert stored(config_file)["org"] == "gradientbang"
 
@@ -249,6 +269,7 @@ class TestSelectWithAnExplicitToken:
         assert json.loads(result.stdout) == {
             "organization": {"name": "gradientbang", "verbose_name": "Gradient Bang"},
             "active_organization_set": False,
+            "pipecat_org_override": None,
         }
         assert "export PIPECAT_ORG=gradientbang" in result.stderr
         assert stored(config_file)["org"] == "file-org"
@@ -280,3 +301,219 @@ class TestTheLineThatSetsAVariable:
         assert organizations._set_variable_line("PIPECAT_ORG", "acme") == (
             '$env:PIPECAT_ORG = "acme"'
         )
+
+
+class TestSelectWithPipecatOrgSet:
+    """With PIPECAT_ORG set alone, the choice is saved for the stored sign-in, but
+    commands in this shell use PIPECAT_ORG's organization while it is set."""
+
+    def test_says_commands_use_pipecat_org(self, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "file-org")
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", *SELECT_ARGS])
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file)["org"] == "gradientbang"
+        assert (
+            "Gradient Bang (gradientbang) was saved as your active organization, but "
+            "PIPECAT_ORG is set to 'file-org'"
+        ) in result.output
+        assert "Current organization set to" not in result.output
+
+    def test_json(self, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "file-org")
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "json", *SELECT_ARGS])
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert (payload["active_organization_set"], payload["pipecat_org_override"]) == (
+            True,
+            "file-org",
+        )
+        assert "PIPECAT_ORG is set to 'file-org'" in result.stderr
+
+    def test_pipecat_org_naming_the_choice_says_nothing_more(self, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "gradientbang")
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", *SELECT_ARGS])
+
+        assert result.exit_code == 0, result.output
+        assert "Current organization set to Gradient Bang (gradientbang)" in result.output
+        assert "PIPECAT_ORG" not in result.output
+
+    def test_without_an_active_organization_none_is_looked_up_or_reported(
+        self, config_file, monkeypatch
+    ):
+        # Looking one up would put it in PIPECAT_ORG for this process, where it
+        # would read as the user's own.
+        write_config(config_file, 'token = "file-token"\n', monkeypatch)
+        lookup = AsyncMock(return_value="test-org")
+        monkeypatch.setattr("pipecatcloud._utils.auth_utils._resolve_default_org", lookup)
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", *SELECT_ARGS])
+
+        assert result.exit_code == 0, result.output
+        lookup.assert_not_awaited()
+        assert stored(config_file)["org"] == "gradientbang"
+        assert "PIPECAT_ORG" not in result.output
+
+    def test_an_account_without_organizations_says_so(self, config_file):
+        client().organizations = AsyncMock(return_value=([], None))
+
+        result = runner.invoke(entrypoint_cli_typer, ["--output", "plain", *SELECT_ARGS])
+
+        assert result.exit_code == 1
+        assert "no organization yet" in result.output
+        assert stored(config_file)["org"] == "file-org"
+
+
+TOKEN_ORG_KEY = {
+    "id": "k1",
+    "key": "pk_tok",
+    "metadata": {"name": "Tok Key"},
+    "revoked": False,
+    "createdAt": "2026-12-18T00:00:00Z",
+}
+
+
+def keys_args(command: str, output: str = "plain") -> list[str]:
+    return ["--output", output, "organizations", "keys", command, "--organization", "tok-org"]
+
+
+class TestDefaultKeyWithAnExplicitToken:
+    """With PIPECAT_TOKEN set, `--organization` can be an organization of another
+    account than the credentials file's sign-in. A default key is not stored
+    there, which would make that organization the file's active one: the
+    commands say how to set PIPECAT_DEFAULT_PUBLIC_KEY, read ahead of the file."""
+
+    @pytest.fixture(autouse=True)
+    def _env_token(self, config_file, monkeypatch):
+        explicit_token(monkeypatch)
+        client().api_keys = AsyncMock(return_value=({"public": [TOKEN_ORG_KEY]}, None))
+        client().api_key_create = AsyncMock(return_value=({"key": "pk_new"}, None))
+        client().api_key_revoke = AsyncMock(return_value=({}, None))
+
+    def test_use_stores_nothing_and_shows_the_line_to_set(self, config_file):
+        tty, prompt = picker(("pk_tok", "Tok Key"))
+
+        with tty, prompt:
+            result = runner.invoke(entrypoint_cli_typer, keys_args("use"))
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file) == {"token": "file-token", "org": "file-org"}
+        assert "API key 'Tok Key' was not saved as your default" in result.output
+        assert result.output.rstrip().endswith("export PIPECAT_DEFAULT_PUBLIC_KEY=pk_tok")
+
+    def test_create_with_default_stores_nothing_and_shows_the_line_to_set(self, config_file):
+        result = runner.invoke(
+            entrypoint_cli_typer, [*keys_args("create"), "--name", "New", "--default"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file) == {"token": "file-token", "org": "file-org"}
+        assert "export PIPECAT_DEFAULT_PUBLIC_KEY=pk_new" in result.output
+        assert "Using as default in local config" not in result.output
+
+    def test_create_json_is_the_key_alone_and_the_words_go_to_stderr(self, config_file):
+        result = runner.invoke(
+            entrypoint_cli_typer,
+            [*keys_args("create", output="json"), "--name", "New", "--default"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"key": "pk_new"}
+        assert "export PIPECAT_DEFAULT_PUBLIC_KEY=pk_new" in result.stderr
+        assert stored(config_file)["org"] == "file-org"
+
+    def test_revoking_the_default_in_the_variable_stores_nothing_and_says_to_unset_it(
+        self, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_DEFAULT_PUBLIC_KEY", "pk_tok")
+        tty, prompt = picker(("k1", "pk_tok"))
+
+        with tty, prompt:
+            result = runner.invoke(entrypoint_cli_typer, keys_args("revoke"))
+
+        assert result.exit_code == 0, result.output
+        client().api_key_revoke.assert_awaited_once_with("k1", "tok-org")
+        assert stored(config_file) == {"token": "file-token", "org": "file-org"}
+        assert "PIPECAT_DEFAULT_PUBLIC_KEY still holds the revoked key" in result.output
+
+
+class TestDefaultKeyWithTheStoredSignIn:
+    @pytest.fixture(autouse=True)
+    def _keys(self, config_file):
+        client().api_keys = AsyncMock(return_value=({"public": [TOKEN_ORG_KEY]}, None))
+        client().api_key_revoke = AsyncMock(return_value=({}, None))
+
+    def test_use_stores_the_key_as_before(self, config_file):
+        tty, prompt = picker(("pk_tok", "Tok Key"))
+
+        with tty, prompt:
+            result = runner.invoke(entrypoint_cli_typer, keys_args("use"))
+
+        assert result.exit_code == 0, result.output
+        saved = stored(config_file)
+        assert saved["tok-org"] == {
+            "default_public_key": "pk_tok",
+            "default_public_key_name": "Tok Key",
+        }
+        assert "set as default" in result.output
+
+    def test_revoking_the_default_clears_it_and_leaves_the_active_organization(
+        self, config_file, monkeypatch
+    ):
+        # PIPECAT_ORG names the organization whose key is revoked; the file's
+        # active organization stays its own.
+        write_config(
+            config_file,
+            'token = "file-token"\norg = "file-org"\n\n'
+            '[tok-org]\ndefault_public_key = "pk_tok"\ndefault_public_key_name = "Tok Key"\n',
+            monkeypatch,
+        )
+        monkeypatch.setenv("PIPECAT_ORG", "tok-org")
+        tty, prompt = picker(("k1", "pk_tok"))
+
+        with tty, prompt:
+            result = runner.invoke(entrypoint_cli_typer, keys_args("revoke"))
+
+        assert result.exit_code == 0, result.output
+        saved = stored(config_file)
+        assert saved["org"] == "file-org"
+        assert "default_public_key" not in saved["tok-org"]
+
+
+class TestTheDefaultKeyIsTheOrganizationsInUse:
+    """A default key is kept in its organization's section of the credentials
+    file, and read for the organization commands use: PIPECAT_ORG's, else the
+    file's active one."""
+
+    @pytest.fixture(autouse=True)
+    def _two_sections(self, config_file, monkeypatch):
+        write_config(
+            config_file,
+            'token = "file-token"\norg = "file-org"\n\n'
+            '[file-org]\ndefault_public_key = "pk_file"\n\n'
+            '[tok-org]\ndefault_public_key = "pk_tok"\n',
+            monkeypatch,
+        )
+
+    def test_the_active_organizations_key(self):
+        assert cli_config.config.get("default_public_key") == "pk_file"
+
+    def test_pipecat_orgs_key(self, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "tok-org")
+
+        assert cli_config.config.get("default_public_key") == "pk_tok"
+
+    def test_none_for_an_organization_without_one(self, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "acme")
+
+        assert cli_config.config.get("default_public_key") is None
+
+    def test_the_variable_comes_first(self, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "tok-org")
+        monkeypatch.setenv("PIPECAT_DEFAULT_PUBLIC_KEY", "pk_env")
+
+        assert cli_config.config.get("default_public_key") == "pk_env"
