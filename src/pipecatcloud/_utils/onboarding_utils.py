@@ -310,7 +310,7 @@ class OnboardOutcome:
     unused_display_name: str | None = None
     # False when `organization` was not stored as the active one: the token
     # came from PIPECAT_TOKEN, not the sign-in in the credentials file, or the
-    # file took another sign-in while the command ran.
+    # file's sign-in changed while the command ran.
     active_organization_set: bool = True
     # Why not, for the console: "environment_token" or "sign_in_changed".
     not_stored_reason: str | None = None

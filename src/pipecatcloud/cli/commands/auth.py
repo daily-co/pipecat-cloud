@@ -1081,7 +1081,7 @@ def _uses_stored_sign_in() -> bool:
 
 
 # Why `_store_for_sign_in` wrote nothing: the token came from PIPECAT_TOKEN, or
-# the credentials file took another sign-in while the command ran.
+# the credentials file's sign-in changed while the command ran.
 NOT_STORED_ENVIRONMENT_TOKEN = "environment_token"
 NOT_STORED_SIGN_IN_CHANGED = "sign_in_changed"
 
@@ -1093,10 +1093,12 @@ def _store_for_sign_in(**changes: Any) -> str | None:
     What the file keeps beside its token belongs to that sign-in's account. A
     token given as PIPECAT_TOKEN can be another account's, and what it chose,
     stored there, would later be sent with the file's token. The file can also
-    take another sign-in while a command waits at a prompt (a login finishing in
-    the background, or `auth login` in another shell), so the token is compared
-    again in the same read of the file that the write starts from, under the lock
-    that orders it with a background login.
+    change while a command waits at a prompt (a login finishing in the
+    background, `auth login` or `auth logout` in another shell), so the token is
+    compared again in the same read of the file that the write starts from, under
+    the lock that orders it with a background login. A browser sign-in's token
+    that another command refreshed meanwhile is still this sign-in: its refresh
+    token is the one this command read, unless the provider rotated it.
     """
     token = API.token
     if not token or not _uses_stored_sign_in():
@@ -1104,8 +1106,11 @@ def _store_for_sign_in(**changes: Any) -> str | None:
         if "PIPECAT_TOKEN" in os.environ:
             return NOT_STORED_ENVIRONMENT_TOKEN
         return NOT_STORED_SIGN_IN_CHANGED
+    refresh_token = None if API._is_pat() else config.get("refresh_token", use_env=False)
     with pending_login.credentials_lock():
-        if not update_user_config(only_for_token=token, **changes):
+        if not update_user_config(
+            only_for_token=token, or_refresh_token=refresh_token or None, **changes
+        ):
             return NOT_STORED_SIGN_IN_CHANGED
     return None
 
@@ -1118,7 +1123,7 @@ def _store_active_org(org: OrganizationRef) -> str | None:
 
 def _sign_in_changed(what: str) -> str:
     return (
-        f"{what}, because another sign-in was stored while this command ran. Check which "
+        f"{what}, because the stored sign-in changed while this command ran. Check which "
         f"account is signed in with [bold]{STATUS_COMMAND}[/bold]."
     )
 

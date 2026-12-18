@@ -641,11 +641,15 @@ class TestTheDefaultKeyIsTheOrganizationsInUse:
 OTHER_SIGN_IN = 'token = "other-token"\norg = "other-org"\n'
 
 
+CHANGED = "the stored sign-in changed while this command ran"
+
+
 class TestASignInStoredWhileTheCommandRan:
-    """The credentials file can take another sign-in while a command waits at its
-    picker: a login finishing in the background, or `auth login` in another shell.
-    What the command chose belongs to the account it started with, and is not
-    written beside the new sign-in."""
+    """The credentials file's sign-in can change while a command waits at its
+    picker: a login finishing in the background, or `auth login` or `auth logout`
+    in another shell. What the command chose belongs to the account it started
+    with, and is not written beside another sign-in. `select` and `keys use`
+    fail, so that commands chained after them don't go ahead."""
 
     @pytest.fixture(autouse=True)
     def _keys(self, config_file):
@@ -654,49 +658,60 @@ class TestASignInStoredWhileTheCommandRan:
     def _another_sign_in(self, config_file):
         return lambda: config_file.write_text(OTHER_SIGN_IN)
 
-    def test_select_writes_nothing_and_says_why(self, config_file):
-        tty, prompt = picker(
-            ("gradientbang", "Gradient Bang"), meanwhile=self._another_sign_in(config_file)
-        )
-
+    def _select(self, output: str = "plain", meanwhile=None):
+        tty, prompt = picker(("gradientbang", "Gradient Bang"), meanwhile=meanwhile)
         with tty, prompt:
-            result = runner.invoke(
-                entrypoint_cli_typer, ["--output", "plain", "organizations", "select"]
+            return runner.invoke(
+                entrypoint_cli_typer, ["--output", output, "organizations", "select"]
             )
 
-        assert result.exit_code == 0, result.output
+    def test_select_writes_nothing_and_fails(self, config_file):
+        result = self._select(meanwhile=self._another_sign_in(config_file))
+
+        assert result.exit_code == 1
         assert config_file.read_text() == OTHER_SIGN_IN
-        assert "another sign-in was stored while this command ran" in result.output
+        assert CHANGED in result.output
         assert "PIPECAT_TOKEN" not in result.output
 
-    def test_select_json_says_it_was_not_set(self, config_file):
-        tty, prompt = picker(
-            ("gradientbang", "Gradient Bang"), meanwhile=self._another_sign_in(config_file)
+    def test_select_json_is_one_error_object(self, config_file):
+        result = self._select("json", meanwhile=self._another_sign_in(config_file))
+
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["error"]["reason"] == "sign_in_changed"
+        assert CHANGED in payload["error"]["error"]
+        assert (payload["organization"]["name"], payload["active_organization_set"]) == (
+            "gradientbang",
+            False,
         )
-
-        with tty, prompt:
-            result = runner.invoke(
-                entrypoint_cli_typer, ["--output", "json", "organizations", "select"]
-            )
-
-        assert result.exit_code == 0, result.output
-        assert json.loads(result.stdout)["active_organization_set"] is False
-        assert "another sign-in was stored" in result.stderr
         assert config_file.read_text() == OTHER_SIGN_IN
 
-    def test_keys_use_writes_nothing_and_says_why(self, config_file):
+    def test_a_sign_in_removed_meanwhile_is_not_called_another(self, config_file):
+        # `auth logout` in another shell: no sign-in was stored, and none is written.
+        result = self._select(meanwhile=config_file.unlink)
+
+        assert result.exit_code == 1
+        assert not config_file.exists()
+        assert CHANGED in result.output
+        assert "another sign-in" not in result.output
+
+    def test_keys_use_writes_nothing_and_fails(self, config_file):
         tty, prompt = picker(("pk_tok", "Tok Key"), meanwhile=self._another_sign_in(config_file))
 
         with tty, prompt:
             result = runner.invoke(entrypoint_cli_typer, keys_args("use"))
+            json_result = runner.invoke(entrypoint_cli_typer, keys_args("use", output="json"))
 
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1
         assert config_file.read_text() == OTHER_SIGN_IN
         assert "API key 'Tok Key' was not saved as your default" in result.output
-        assert "another sign-in was stored while this command ran" in result.output
+        assert CHANGED in result.output
         assert "PIPECAT_DEFAULT_PUBLIC_KEY" not in result.output
+        assert json_result.exit_code == 1
+        assert json.loads(json_result.stdout)["error"]["reason"] == "sign_in_changed"
 
     def test_keys_create_json_says_the_default_was_not_set(self, config_file):
+        # The key exists by then: the command reports it, and succeeds.
         def create(*_args, **_kwargs):
             config_file.write_text(OTHER_SIGN_IN)
             return {"key": "pk_new"}, None
@@ -716,8 +731,42 @@ class TestASignInStoredWhileTheCommandRan:
         self, config_file, monkeypatch
     ):
         explicit_token(monkeypatch, "file-token")
+
+        result = self._select(meanwhile=self._another_sign_in(config_file))
+
+        assert result.exit_code == 1
+        assert config_file.read_text() == OTHER_SIGN_IN
+        assert CHANGED in result.output
+
+    def test_the_same_sign_in_is_written_as_before(self, config_file):
+        result = self._select()
+
+        assert result.exit_code == 0, result.output
+        saved = stored(config_file)
+        assert (saved["token"], saved["org"]) == ("file-token", "gradientbang")
+
+
+class TestASignInRefreshedWhileTheCommandRan:
+    """Another command can refresh the stored browser sign-in while this one
+    waits: the file then holds a new token with the same refresh token. That is
+    still the sign-in the command started with."""
+
+    @pytest.fixture(autouse=True)
+    def _browser_sign_in(self, config_file, monkeypatch):
+        write_config(
+            config_file,
+            'token = "file-token"\nrefresh_token = "file-refresh"\norg = "file-org"\n',
+            monkeypatch,
+        )
+        client().api_keys = AsyncMock(return_value=({"public": [TOKEN_ORG_KEY]}, None))
+
+    def _meanwhile(self, config_file, text: str):
+        return lambda: config_file.write_text(text)
+
+    def test_select_still_saves(self, config_file):
+        refreshed = 'token = "refreshed-token"\nrefresh_token = "file-refresh"\norg = "file-org"\n'
         tty, prompt = picker(
-            ("gradientbang", "Gradient Bang"), meanwhile=self._another_sign_in(config_file)
+            ("gradientbang", "Gradient Bang"), meanwhile=self._meanwhile(config_file, refreshed)
         )
 
         with tty, prompt:
@@ -726,20 +775,56 @@ class TestASignInStoredWhileTheCommandRan:
             )
 
         assert result.exit_code == 0, result.output
-        assert config_file.read_text() == OTHER_SIGN_IN
-        assert "another sign-in was stored while this command ran" in result.output
+        saved = stored(config_file)
+        assert (saved["token"], saved["refresh_token"], saved["org"]) == (
+            "refreshed-token",
+            "file-refresh",
+            "gradientbang",
+        )
 
-    def test_the_same_sign_in_is_written_as_before(self, config_file):
-        tty, prompt = picker(("gradientbang", "Gradient Bang"))
+    def test_keys_use_still_saves(self, config_file):
+        refreshed = 'token = "refreshed-token"\nrefresh_token = "file-refresh"\norg = "file-org"\n'
+        tty, prompt = picker(
+            ("pk_tok", "Tok Key"), meanwhile=self._meanwhile(config_file, refreshed)
+        )
+
+        with tty, prompt:
+            result = runner.invoke(entrypoint_cli_typer, keys_args("use"))
+
+        assert result.exit_code == 0, result.output
+        saved = stored(config_file)
+        assert (saved["token"], saved["org"]) == ("refreshed-token", "tok-org")
+        assert saved["tok-org"]["default_public_key"] == "pk_tok"
+
+    def test_another_accounts_sign_in_is_still_refused(self, config_file):
+        other = 'token = "other-token"\nrefresh_token = "other-refresh"\norg = "other-org"\n'
+        tty, prompt = picker(
+            ("gradientbang", "Gradient Bang"), meanwhile=self._meanwhile(config_file, other)
+        )
 
         with tty, prompt:
             result = runner.invoke(
                 entrypoint_cli_typer, ["--output", "plain", "organizations", "select"]
             )
 
-        assert result.exit_code == 0, result.output
-        saved = stored(config_file)
-        assert (saved["token"], saved["org"]) == ("file-token", "gradientbang")
+        assert result.exit_code == 1
+        assert config_file.read_text() == other
+        assert CHANGED in result.output
+
+    def test_a_sign_in_without_a_refresh_token_is_refused(self, config_file, monkeypatch):
+        # A Personal Access Token stored in its place clears the refresh token.
+        pat = 'token = "pcc_pat_other"\nrefresh_token = ""\norg = "other-org"\n'
+        tty, prompt = picker(
+            ("gradientbang", "Gradient Bang"), meanwhile=self._meanwhile(config_file, pat)
+        )
+
+        with tty, prompt:
+            result = runner.invoke(
+                entrypoint_cli_typer, ["--output", "plain", "organizations", "select"]
+            )
+
+        assert result.exit_code == 1
+        assert config_file.read_text() == pat
 
 
 class TestWritingOnlyForASignIn:

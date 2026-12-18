@@ -2655,7 +2655,7 @@ class TestASignInStoredWhileOnboarding:
         assert result.exit_code == 0, result.output
         assert config_file.read_text() == self.OTHER_SIGN_IN
         assert "Created organization Mine (my-workspace)" in result.output
-        assert "another sign-in was stored while this command ran" in result.output
+        assert "the stored sign-in changed while this command ran" in result.output
         assert "PIPECAT_TOKEN" not in result.output
 
     def test_json_says_it_was_not_set(self, api_server, config_file, monkeypatch):
@@ -2680,5 +2680,5 @@ class TestASignInStoredWhileOnboarding:
             False,
             None,
         )
-        assert "another sign-in was stored while this command ran" in result.stderr
+        assert "the stored sign-in changed while this command ran" in result.stderr
         assert config_file.read_text() == self.OTHER_SIGN_IN

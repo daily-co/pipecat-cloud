@@ -154,6 +154,7 @@ def update_user_config(
     clear_active_org: bool = False,
     org_section: str | None = None,
     only_for_token: str | None = None,
+    or_refresh_token: str | None = None,
 ) -> bool:
     """Write the given values to the credentials file, and say whether they were.
 
@@ -167,7 +168,9 @@ def update_user_config(
     `only_for_token` writes nothing, and returns False, unless the file's token is
     that one: what goes beside a sign-in belongs to its account, and the file may
     hold another sign-in by now. It is checked in the same read of the file that
-    the write starts from.
+    the write starts from. `or_refresh_token` also accepts the file holding that
+    refresh token: the same sign-in, its token refreshed since. Every sign-in
+    stored replaces the refresh token, so another account's never holds it.
     """
     global user_config
 
@@ -175,7 +178,8 @@ def update_user_config(
     existing_config = _read_user_config()
 
     if only_for_token is not None and existing_config.get("token") != only_for_token:
-        return False
+        if not or_refresh_token or existing_config.get("refresh_token") != or_refresh_token:
+            return False
 
     # Only update top level token if provided
     if token:

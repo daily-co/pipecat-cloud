@@ -122,8 +122,8 @@ async def select(organization: str = typer.Option(None, "--organization", "-o"))
 
         org = OrganizationRef(selected_org[0], selected_org[1] or None)
         # Not stored when the token came from PIPECAT_TOKEN: its account can be
-        # another than the credentials file's sign-in. Nor when the file took
-        # another sign-in while the picker waited.
+        # another than the credentials file's sign-in. Nor when the file's
+        # sign-in changed while the picker waited.
         not_stored = _store_active_org(org)
     except typer.Exit:
         raise
@@ -131,6 +131,18 @@ async def select(organization: str = typer.Option(None, "--organization", "-o"))
         logger.debug(describe_exception(e))
         _fail("Unable to update user credentials. Please contact support.", "config_not_written")
 
+    # A failure, unlike PIPECAT_TOKEN's case: commands chained after this one
+    # would use the other sign-in's organization. Running it again chooses for it.
+    if not_stored == NOT_STORED_SIGN_IN_CHANGED:
+        _fail(
+            _select_not_saved(org, not_stored),
+            NOT_STORED_SIGN_IN_CHANGED,
+            outside={
+                "organization": org.to_json(),
+                "active_organization_set": False,
+                "pipecat_org_override": None,
+            },
+        )
     active_set = not_stored is None
     # Saved, but PIPECAT_ORG names another, which commands use while it is set.
     override = _org_env_override(org) if active_set else None
@@ -372,7 +384,8 @@ async def create_key(
         ).ask_async()
 
     # Asked for, but not stored: the token came from PIPECAT_TOKEN, or the
-    # credentials file took another sign-in while the command ran.
+    # credentials file's sign-in changed while the command ran. The key exists
+    # by then, so the command still succeeds.
     not_stored = None
     if make_active:
         reason = _store_default_key(org, data["key"], api_key_name)
@@ -615,14 +628,18 @@ async def use_key(
 
     try:
         reason = _store_default_key(org, key[0], key[1])
-        if reason:
-            console.print(_default_key_not_saved(key[1], key[0], org, reason))
-        else:
-            console.success(f"API key with name: [bold]'{key[1]}'[/bold] set as default.")
     except Exception as e:
         logger.debug(describe_exception(e))
         console.error("Unable to set default key in local config. Please contact support.")
         raise typer.Exit(1)
+    # A failure, as for `select`: commands chained after this one would start
+    # sessions with the other sign-in's default key.
+    if reason == NOT_STORED_SIGN_IN_CHANGED:
+        _fail(_default_key_not_saved(key[1], key[0], org, reason), reason)
+    if reason:
+        console.print(_default_key_not_saved(key[1], key[0], org, reason))
+    else:
+        console.success(f"API key with name: [bold]'{key[1]}'[/bold] set as default.")
 
 
 # ---- Properties Commands ----
