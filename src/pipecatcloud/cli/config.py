@@ -153,8 +153,9 @@ def update_user_config(
     token_expires_at: float | None = None,
     clear_active_org: bool = False,
     org_section: str | None = None,
-):
-    """Write the given values to the credentials file.
+    only_for_token: str | None = None,
+) -> bool:
+    """Write the given values to the credentials file, and say whether they were.
 
     `clear_active_org` removes the active organization, for a sign-in whose
     account has none yet: an organization left from an earlier sign-in may
@@ -162,11 +163,19 @@ def update_user_config(
 
     `org_section` names the organization whose section takes `additional_data`
     when no `active_org` is given, leaving the active organization as it is.
+
+    `only_for_token` writes nothing, and returns False, unless the file's token is
+    that one: what goes beside a sign-in belongs to its account, and the file may
+    hold another sign-in by now. It is checked in the same read of the file that
+    the write starts from.
     """
     global user_config
 
     # Load the existing toml (if it exists)
     existing_config = _read_user_config()
+
+    if only_for_token is not None and existing_config.get("token") != only_for_token:
+        return False
 
     # Only update top level token if provided
     if token:
@@ -196,6 +205,7 @@ def update_user_config(
         # Update in-memory config so subsequent reads (e.g. after token refresh)
         # see the new values without re-reading from disk
         user_config = existing_config
+        return True
     except PermissionError:
         raise ConfigError(f"Permission denied when writing to {user_config_path}")
     except FileNotFoundError:

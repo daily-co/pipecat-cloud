@@ -731,6 +731,14 @@ class TestBackgroundLoginLifecycle:
         assert "No sign-in is stored on this computer" in error["error"]
         assert fake.sent("POST", "/auth/logout") == []
 
+    def test_logout_signed_out_writes_the_same_error_object(self, fake, config_file):
+        result = invoke("logout")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "not_signed_in"
+        assert "You are not logged in" in error["error"]
+
     @pytest.mark.parametrize(
         "at_start",
         ["", 'token = "old-token"\nrefresh_token = "old-refresh"\n'],
@@ -1815,6 +1823,56 @@ class TestAuthStatus:
         assert report["signed_in"] is False
         assert report["next_command"] is None
         assert "replace or unset PIPECAT_TOKEN" in plain.output
+
+    def test_the_stored_token_given_as_the_variable_is_the_stored_one(
+        self, fake, config_file, monkeypatch
+    ):
+        # As `auth login` names it: the variable holds the stored sign-in.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "browser-token")
+        fake.route("GET", ORGS, org_list(("acme", "Acme")))
+        fake.route("GET", billing_path("acme"), (200, READY))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["token_source"]) == (True, "stored")
+        assert "from PIPECAT_TOKEN" not in plain.output
+
+    def test_a_refused_stored_token_in_the_variable_is_not_fixed_by_logging_in(
+        self, fake, config_file, monkeypatch
+    ):
+        # A new sign-in would leave the variable holding the refused token.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "browser-token")
+        fake.route("GET", ORGS, (401, {"error": "Unauthorized", "code": "401"}))
+        fake.route("GET", USERS, (401, {"error": "Unauthorized", "code": "401"}))
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["token_source"]) == (False, "stored")
+        assert report["next_command"] is None
+        assert "replace or unset PIPECAT_TOKEN" in plain.output
+
+    def test_an_empty_variable_hides_the_stored_sign_in(self, fake, config_file, monkeypatch):
+        # Commands read it ahead of the credentials file even when empty, and so
+        # send no token: logging in again doesn't change that.
+        write_config(config_file, 'token = "browser-token"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_TOKEN", "")
+
+        report = status_json()
+        plain = invoke("status", output="plain")
+
+        assert (report["signed_in"], report["auth_method"], report["token_source"]) == (
+            False,
+            None,
+            "environment",
+        )
+        assert report["next_command"] is None
+        assert "Signed in: no. PIPECAT_TOKEN is set, but empty." in plain.output
+        assert "replace or unset PIPECAT_TOKEN" in plain.output
+        assert fake.requests == []
 
     def _token_beside_the_files_sign_in(self, config_file, monkeypatch) -> None:
         """PIPECAT_TOKEN set, with another sign-in and its organization in the file."""

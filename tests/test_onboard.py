@@ -1244,6 +1244,44 @@ class TestLoginWithAnExplicitToken:
         assert ENV_TOKEN_NOTE in result.output
         assert "Unset PIPECAT_ORG too" in result.output
 
+    def test_pipecat_org_naming_the_stored_organization_can_stay(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_ORG", "acme")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        with sign_in():
+            result = invoke("login")
+
+        assert result.exit_code == 0, result.output
+        assert ENV_TOKEN_NOTE in result.output
+        assert "Unset PIPECAT_ORG too" not in result.output
+
+    def test_an_empty_variable_is_the_environment_too(self, api_server, config_file, monkeypatch):
+        # Read ahead of the credentials file even when empty.
+        monkeypatch.setenv("PIPECAT_TOKEN", "")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        with sign_in():
+            result = invoke("login", output="json")
+
+        assert result.exit_code == 0, result.output
+        assert jsonlib.loads(result.stdout)["token_source"] == "environment"
+        assert ENV_TOKEN_NOTE in result.stderr
+
+    def test_the_variable_holding_the_new_sign_ins_token_is_the_stored_one(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_TOKEN", "new-token")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        with sign_in():
+            result = invoke("login", output="json")
+
+        assert result.exit_code == 0, result.output
+        assert jsonlib.loads(result.stdout)["token_source"] == "stored"
+        assert "PIPECAT_TOKEN" not in result.stderr
+
     def test_an_account_without_an_organization(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list())
 
@@ -2492,3 +2530,65 @@ class TestPipecatOrgNamingAnotherOrganization:
         assert payload["pipecat_org_override"] == "other-org"
         assert stored(config_file)["org"] == "my-workspace"
         assert "PIPECAT_ORG is set to 'other-org'" in result.stderr
+
+
+class TestASignInStoredWhileOnboarding:
+    """The credentials file can take another sign-in while onboarding waits for
+    answers. The organization set up belongs to the account onboarding started
+    with, and is not stored beside the new sign-in."""
+
+    OTHER_SIGN_IN = 'token = "other-token"\norg = "other-org"\n'
+
+    def _answers_while_another_signs_in(self, config_file, answers: list[str]):
+        pending = iter(answers)
+
+        def answer(*_args, **_kwargs):
+            config_file.write_text(self.OTHER_SIGN_IN)
+            return next(pending)
+
+        questionary = MagicMock()
+        questionary.text.return_value.ask_async = AsyncMock(side_effect=answer)
+        return (
+            patch("pipecatcloud.cli.commands.auth.stdin_is_interactive", return_value=True),
+            patch("pipecatcloud.cli.commands.auth.questionary", questionary),
+        )
+
+    def test_the_organization_is_not_stored_and_it_says_why(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        tty, prompts = self._answers_while_another_signs_in(config_file, ["my-workspace", "Mine"])
+        with tty, prompts:
+            result = invoke("onboard")
+
+        assert result.exit_code == 0, result.output
+        assert config_file.read_text() == self.OTHER_SIGN_IN
+        assert "Created organization Mine (my-workspace)" in result.output
+        assert "another sign-in was stored while this command ran" in result.output
+        assert "PIPECAT_TOKEN" not in result.output
+
+    def test_json_says_it_was_not_set(self, api_server, config_file, monkeypatch):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+        # Stored while the organization is set up: json mode asks nothing.
+        set_up = API._onboarding
+
+        async def onboarding(*args, **kwargs):
+            answer = await set_up(*args, **kwargs)
+            config_file.write_text(self.OTHER_SIGN_IN)
+            return answer
+
+        monkeypatch.setattr(API, "_onboarding", onboarding)
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert (payload["active_organization_set"], payload["pipecat_org_override"]) == (
+            False,
+            None,
+        )
+        assert "another sign-in was stored while this command ran" in result.stderr
+        assert config_file.read_text() == self.OTHER_SIGN_IN

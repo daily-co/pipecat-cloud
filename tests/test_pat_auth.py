@@ -50,22 +50,17 @@ class TestAPIPATDetection:
         """PAT tokens should never be considered expired (no OAuth refresh)."""
         assert pat_client._is_token_expired() is False
 
-    @patch("pipecatcloud.api.config")
-    def test_oauth_token_checks_expiry(self, mock_config, oauth_client):
+    def test_oauth_token_checks_expiry(self, oauth_client):
         """OAuth tokens should still check expiry normally."""
-        # Simulate expired token
-        mock_config.get.return_value = "0"  # epoch 0 = long expired
-        # _is_token_expired imports cli config lazily, mock that too
-        with patch("pipecatcloud.api.time") as mock_time:
-            mock_time.time.return_value = 9999999999
-            # Need to mock the lazy import of cli config
-            with patch.dict("sys.modules", {"pipecatcloud.cli.config": MagicMock()}):
-                from pipecatcloud.cli import config as cli_config_mod
-
-                cli_config_mod.config = MagicMock()
-                cli_config_mod.config.get.return_value = 0  # expired
-                # The method does a lazy import, so we patch at that level
-                assert oauth_client._is_pat() is False
+        # The stored sign-in, its expiry long past. Patched where the method's lazy
+        # import finds it, and put back after: other tests read the real one.
+        stored = {"token": oauth_client.token, "token_expires_at": 0}
+        with patch("pipecatcloud.cli.config.config") as cli_config:
+            cli_config.get.side_effect = lambda key, default=None, use_env=True: stored.get(
+                key, default
+            )
+            assert oauth_client._is_pat() is False
+            assert oauth_client._is_token_expired() is True
 
     @pytest.mark.asyncio
     async def test_pat_skips_refresh_in_base_request(self, pat_client):
