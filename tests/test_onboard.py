@@ -355,6 +355,59 @@ class TestOnboardJoinsInvitation:
         assert "no longer exists" in result.output
         assert "org" not in stored(config_file)
 
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {"outcome": "joined", "organization": None},
+            {"user": {"id": "u1"}, "organization": None},
+        ],
+    )
+    def test_a_null_organization_is_gone_whatever_the_list_shows(
+        self, api_server, config_file, answer
+    ):
+        api_server.route("GET", ORGS, org_list(), org_list(("beta", "Beta")))
+        api_server.route("POST", ONBOARDING, (200, answer))
+        api_server.route("GET", billing_path("beta"), (200, READY))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
+        api_server.route("GET", ORGS, org_list(), org_list(("beta", "Beta")))
+        json_result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        assert "no longer exists" in result.output
+        assert "Joined organization" not in result.output
+        assert "Your account belongs to: Beta (beta)" in result.output
+        assert "organizations select" in result.output
+        assert "org" not in stored(config_file)
+        assert api_server.sent("GET", billing_path("beta")) == []
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["reason"] == "organization_unknown"
+        assert error["organizations"] == [{"name": "beta", "verbose_name": "Beta"}]
+        assert error["trial_code"]["reason"] == "joined_existing_organization"
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            [org_list()],
+            # A brand-new account's list: refused, while the user endpoint answers.
+            [(401, {"error": "Unauthorized", "code": "401"})],
+        ],
+    )
+    def test_an_empty_list_is_not_a_gone_invitation(self, api_server, config_file, listed):
+        api_server.route("GET", ORGS, org_list(), *listed)
+        api_server.route("GET", USERS, (200, {"user": {"userId": "u1", "emails": []}}))
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "joined"}))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 1
+        assert "no longer exists" not in result.output
+        assert "joined an organization through a pending invitation" in result.output
+        assert "lists no organization yet" in result.output
+        assert "organizations list in a minute" in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert "org" not in stored(config_file)
+
     def test_a_null_organization_with_a_failed_lookup_is_still_gone(self, api_server, config_file):
         # The API answers a null organization only when none it invited to exists.
         api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
@@ -1439,6 +1492,7 @@ class TestOnboardLostAnswer:
         assert result.exit_code == 1
         assert "may or may not" in result.output
         assert "auth onboard" in result.output
+        assert "makes it your active one" in result.output
         error = jsonlib.loads(json_result.stdout)["error"]
         assert error["reason"] == "no_response"
         assert error["status"] == status
@@ -1507,34 +1561,53 @@ class TestOnboardOtherAnswers:
         assert api_server.sent("POST", redeem_path("acme")) == []
         assert stored(config_file)["org"] == "mine"
 
-    def test_a_generated_id_is_the_accounts_only_organization(self, api_server, config_file):
-        api_server.route("GET", ORGS, org_list(), org_list(("brave-otter-1", "Default")))
+    def test_a_generated_id_is_never_taken_from_the_list(self, api_server, config_file):
+        # The only organization listed may be a membership that appeared since
+        # the check, with the new organization not listed yet.
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
         api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
-        api_server.route("POST", redeem_path("brave-otter-1"), (200, {"trialCodeApplied": True}))
-        api_server.route("GET", billing_path("brave-otter-1"), (200, READY))
+        api_server.route("POST", redeem_path("acme"), (200, {"trialCodeApplied": True}))
+        api_server.route("GET", billing_path("acme"), (200, READY))
 
         result = invoke("onboard", "--trial-code", "TRIAL-1")
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
+        json_result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
 
-        assert result.exit_code == 0, result.output
-        assert len(api_server.sent("POST", redeem_path("brave-otter-1"))) == 1
-        assert stored(config_file)["org"] == "brave-otter-1"
+        assert result.exit_code == 1
+        assert "do not show which one it is: Acme (acme)" in result.output
+        assert "organizations select" in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert api_server.sent("POST", redeem_path("acme")) == []
+        assert api_server.sent("GET", billing_path("acme")) == []
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["reason"] == "organization_unknown"
+        assert error["organizations"] == [{"name": "acme", "verbose_name": "Acme"}]
 
-    @pytest.mark.parametrize(
-        "args, listed",
-        [
-            # The ID sent is not listed; the only organization listed is another.
-            (["--org-name", "mine"], [("acme", "Acme")]),
-            # A generated ID, and more than one organization to choose from.
-            ([], [("acme", "Acme"), ("brave-otter-1", "Default")]),
-        ],
-    )
-    def test_an_organization_that_cannot_be_identified_is_not_used(
-        self, api_server, config_file, args, listed
-    ):
-        api_server.route("GET", ORGS, org_list(), org_list(*listed))
+    def test_a_sent_id_not_listed_is_not_a_choice_among_the_others(self, api_server, config_file):
+        # Every organization listed is another than the one created.
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
         api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
 
-        result = invoke("onboard", *args, "--trial-code", "TRIAL-1")
+        result = invoke("onboard", "--org-name", "mine", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 1
+        assert "'mine' is not listed yet" in result.output
+        assert "organizations list in a minute" in result.output
+        assert "organizations select" not in result.output
+        assert "Acme (acme)" not in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert api_server.sent("POST", redeem_path("acme")) == []
+        assert "org" not in stored(config_file)
+
+    def test_an_organization_that_cannot_be_identified_is_not_used(self, api_server, config_file):
+        # A generated ID, and more than one organization to choose from.
+        api_server.route(
+            "GET", ORGS, org_list(), org_list(("acme", "Acme"), ("brave-otter-1", "Default"))
+        )
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
 
         assert result.exit_code == 1
         assert "Your organization was set up, but the answer did not name it" in result.output
@@ -1879,6 +1952,39 @@ class TestAnUnrecognizedOnboardingAnswer:
         }
         assert payload["billing_url"] == "https://pipecat.daily.co/my-workspace/settings/billing"
 
+    @pytest.mark.parametrize(
+        "args", [["--org-name", "my-workspace"], []], ids=["sent-id-not-listed", "generated-id"]
+    )
+    def test_another_listed_organization_is_not_taken_for_it(self, api_server, config_file, args):
+        # Acme may be a membership that appeared meanwhile: nothing is stored,
+        # and the trial code is not pointed at its billing page.
+        api_server.route("POST", ONBOARDING, (200, {}))
+        api_server.route("GET", billing_path("acme"), (200, NOT_READY))
+
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
+        result = invoke("onboard", *args, "--trial-code", "T1")
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
+        json_result = invoke("onboard", *args, "--trial-code", "T1", output="json")
+
+        assert result.exit_code == 1
+        assert "is not known" in result.output
+        assert "Your account belongs to: Acme (acme)" in result.output
+        assert "organizations select" in result.output
+        assert "now your active organization" not in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert "/acme/settings/billing" not in result.output
+        assert "org" not in stored(config_file)
+        assert api_server.sent("GET", billing_path("acme")) == []
+        assert api_server.sent("POST", redeem_path("acme")) == []
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["reason"] == "outcome_unknown"
+        assert error["organizations"] == [{"name": "acme", "verbose_name": "Acme"}]
+        assert error["trial_code"] == {
+            "applied": False,
+            "reason": "outcome_unknown",
+            "message": None,
+        }
+
     def test_a_failed_lookup_is_reported_as_such(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
         api_server.route("POST", ONBOARDING, (200, {}))
@@ -2029,6 +2135,36 @@ class TestAnExplicitTokenDoesNotStoreItsOrganization:
         assert error["reason"] == "has_organization"
         assert error["active_organization_set"] is False
         assert "PIPECAT_ORG=acme" in error["error"]
+
+    def test_a_lost_answer_does_not_promise_to_store_the_organization(
+        self, api_server, config_file, monkeypatch
+    ):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 1
+        assert "may or may not" in result.output
+        assert "makes it your active one" not in result.output
+        assert "reports the organization if it was created" in result.output
+        assert "set PIPECAT_ORG to select it" in result.output
+
+    def test_an_unreadable_answer_does_not_promise_to_store_the_organization(
+        self, api_server, config_file, monkeypatch
+    ):
+        self._env_token(config_file, monkeypatch)
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        api_server.route("POST", ONBOARDING, (200, {}))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "outcome_unknown"
+        assert "makes it your active one" not in error["error"]
+        assert "set PIPECAT_ORG to select it" in error["error"]
 
     def test_a_rerun_names_the_only_organization_over_the_files_own(
         self, api_server, config_file, monkeypatch
