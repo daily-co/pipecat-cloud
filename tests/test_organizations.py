@@ -128,4 +128,5 @@ class TestAccountWithNoOrganization:
                 )
 
         assert result.exit_code == 1
-        assert "No organizations associated with user account" in result.output
+        assert "no organization yet" in result.output
+        assert "auth onboard" in result.output
