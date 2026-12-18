@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json as jsonlib
 import os
+import shlex
 import socket
 import sys
 import threading
@@ -1340,11 +1341,81 @@ class TestOnboardLostAnswer:
 
         assert result.exit_code == 1
         assert "may or may not" in result.output
-        assert "auth onboard" in result.output
-        assert "makes it your active one" in result.output
+        assert "Check first with pipecat cloud organizations list" in result.output
+        assert "If 'my-workspace' is listed" in result.output
+        assert "organizations select" in result.output
+        assert "run the same command again" in result.output
+        assert "auth onboard --org-name my-workspace" in result.output
+        assert "active one" not in result.output
         error = jsonlib.loads(json_result.stdout)["error"]
         assert error["reason"] == "no_response"
         assert error["status"] == status
+        assert error["retry_command"] == "pipecat cloud auth onboard --org-name my-workspace"
+
+    def test_the_rerun_command_keeps_the_options_and_hides_the_trial_code(
+        self, api_server, config_file
+    ):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+        args = [
+            "onboard",
+            "--org-name",
+            "my-workspace",
+            "--display-name",
+            "My Team's",
+            "--trial-code",
+            "SECRET-123",
+        ]
+
+        result = invoke(*args)
+        json_result = invoke(*args, output="json")
+
+        assert result.exit_code == 1
+        assert "SECRET-123" not in result.output
+        assert "--trial-code <trial-code>" in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert "https://pipecat.daily.co/my-workspace/settings/billing" in result.output
+        assert "SECRET-123" not in json_result.stdout + json_result.stderr
+        command = jsonlib.loads(json_result.stdout)["error"]["retry_command"]
+        if os.name == "nt":
+            assert command.endswith('--display-name "My Team\'s" --trial-code <trial-code>')
+        else:
+            assert shlex.split(command) == [
+                "pipecat",
+                "cloud",
+                "auth",
+                "onboard",
+                "--org-name",
+                "my-workspace",
+                "--display-name",
+                "My Team's",
+                "--trial-code",
+                "<trial-code>",
+            ]
+
+    def test_a_generated_id_is_looked_for_then_rerun_without_one(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+
+        result = invoke("onboard", "--display-name", "Mine", output="json")
+
+        error = jsonlib.loads(result.stdout)["error"]
+        assert "If an organization is listed, it may be the one" in error["error"]
+        assert "If none is listed, run the same command again" in error["error"]
+        assert error["retry_command"] == "pipecat cloud auth onboard --display-name Mine"
+
+    def test_pipecat_org_is_said_to_win_over_a_selection(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_ORG", "other-org")
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (502, {"message": "Gateway"}))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 1
+        assert "PIPECAT_ORG is set to 'other-org'" in result.output
+        assert "active one" not in result.output
 
     def test_an_error_the_api_answered_is_reported_as_it_is(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list())
@@ -1842,7 +1913,9 @@ class TestAnUnrecognizedOnboardingAnswer:
         assert result.exit_code == 1
         error = jsonlib.loads(result.stdout)["error"]
         assert error["reason"] == "outcome_unknown"
-        assert "auth onboard again" in error["error"]
+        assert "Check first with pipecat cloud organizations list" in error["error"]
+        assert "run the same command again" in error["error"]
+        assert error["retry_command"] == "pipecat cloud auth onboard --org-name my-workspace"
         assert "invitation" not in error["error"]
 
 
@@ -1984,9 +2057,10 @@ class TestAnExplicitTokenDoesNotStoreItsOrganization:
 
         assert result.exit_code == 1
         assert "may or may not" in result.output
-        assert "makes it your active one" not in result.output
-        assert "reports the organization if it was created" in result.output
-        assert "set PIPECAT_ORG to select it" in result.output
+        assert "active one" not in result.output
+        assert "set PIPECAT_ORG to choose it" in result.output
+        assert "organizations select" not in result.output
+        assert "run the same command again" in result.output
 
     def test_an_unreadable_answer_does_not_promise_to_store_the_organization(
         self, api_server, config_file, monkeypatch
@@ -2000,8 +2074,9 @@ class TestAnExplicitTokenDoesNotStoreItsOrganization:
         assert result.exit_code == 1
         error = jsonlib.loads(result.stdout)["error"]
         assert error["reason"] == "outcome_unknown"
-        assert "makes it your active one" not in error["error"]
-        assert "set PIPECAT_ORG to select it" in error["error"]
+        assert "active one" not in error["error"]
+        assert "set PIPECAT_ORG to choose it" in error["error"]
+        assert "organizations select" not in error["error"]
 
     def test_a_rerun_names_the_only_organization_over_the_files_own(
         self, api_server, config_file, monkeypatch
