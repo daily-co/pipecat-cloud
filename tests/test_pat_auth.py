@@ -144,6 +144,46 @@ class TestUsePATCommand:
             # Should show success
             mock_console.success.assert_called_once()
 
+    async def _use_pat_with_env_token(self, monkeypatch, env_token: str) -> str:
+        """Run use-pat with PIPECAT_TOKEN set; returns the success message."""
+        from pipecatcloud.cli.commands.auth import _use_pat_impl
+
+        monkeypatch.setenv("PIPECAT_TOKEN", env_token)
+        monkeypatch.delenv("PIPECAT_ORG", raising=False)
+        with (
+            patch(
+                "pipecatcloud.cli.commands.auth._get_account_org",
+                new=AsyncMock(return_value=("my-org", "My Organization")),
+            ),
+            patch("pipecatcloud.cli.commands.auth.update_user_config") as mock_update,
+            patch("pipecatcloud.cli.commands.auth.console") as mock_console,
+            patch("pipecatcloud.cli.commands.auth.config", {"org": None}),
+        ):
+            await _use_pat_impl("pcc_pat_60ee796dc5bade735a3b0ef1b5730618")
+
+        mock_update.assert_called_once()
+        return str(mock_console.success.call_args)
+
+    @pytest.mark.asyncio
+    async def test_use_pat_with_pipecat_token_set_says_the_variable_stays_in_use(self, monkeypatch):
+        """The token is stored, but commands in this shell keep using PIPECAT_TOKEN."""
+        message = await self._use_pat_with_env_token(monkeypatch, "pcc_pat_another_account")
+
+        assert (
+            "PIPECAT_TOKEN is set, so commands in this shell keep using it, not this "
+            "Personal Access Token, until you unset it."
+        ) in message
+
+    @pytest.mark.asyncio
+    async def test_use_pat_of_the_token_already_in_pipecat_token_says_nothing_of_it(
+        self, monkeypatch
+    ):
+        message = await self._use_pat_with_env_token(
+            monkeypatch, "pcc_pat_60ee796dc5bade735a3b0ef1b5730618"
+        )
+
+        assert "PIPECAT_TOKEN" not in message
+
     @pytest.mark.asyncio
     async def test_use_pat_handles_invalid_token(self):
         """use-pat should show error for invalid/expired tokens."""

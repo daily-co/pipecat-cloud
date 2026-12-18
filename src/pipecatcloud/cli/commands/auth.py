@@ -652,13 +652,55 @@ def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoRe
     detail = f": {escape(str(message).rstrip('.'))}." if message else "."
     if not signed_in:
         _fail(f"Could not read your account's organizations{detail}", "organizations_unavailable")
+    stored_token = config.get("token", use_env=False)
     _fail(
-        f"Signed in, but could not read your account's organizations{detail}\n"
-        "Your sign-in is stored and your active organization is unchanged. Run "
-        f"[bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again.",
+        _with_note(
+            f"Signed in, but could not read your account's organizations{detail}\n"
+            "Your sign-in is stored and your active organization is unchanged. Run "
+            f"[bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again.",
+            _environment_token_note(stored_token),
+        ),
         "unauthorized" if e.unauthorized else "organizations_unavailable",
-        outside={"signed_in": True},
+        outside=_signed_in_json(stored_token),
     )
+
+
+def _environment_token_in_use(stored_token: str | None) -> bool:
+    """Whether commands take another token than the sign-in stored, or about to be
+    stored: one given as PIPECAT_TOKEN, which the CLI reads ahead of the
+    credentials file, even when it is empty."""
+    token = os.environ.get("PIPECAT_TOKEN")
+    return token is not None and token != stored_token
+
+
+def _token_source(stored_token: str | None) -> str:
+    """Where commands take their token from once a login stores its sign-in, named
+    as `auth status` names it."""
+    return "environment" if _environment_token_in_use(stored_token) else "stored"
+
+
+def _signed_in_json(stored_token: str | None) -> dict:
+    """What `auth login`'s JSON says once its sign-in is stored, whatever else."""
+    return {"signed_in": True, "token_source": _token_source(stored_token)}
+
+
+def _environment_token_note(stored_token: str | None, what: str = "this sign-in") -> str | None:
+    """What to say when a sign-in is stored while PIPECAT_TOKEN is set: commands
+    keep using the variable. PIPECAT_ORG set beside it would also come ahead of the
+    active organization stored with the sign-in, which may not belong to it."""
+    if not _environment_token_in_use(stored_token):
+        return None
+    note = (
+        f"PIPECAT_TOKEN is set, so commands in this shell keep using it, not {what}, "
+        "until you unset it."
+    )
+    if "PIPECAT_ORG" in os.environ:
+        note += " Unset PIPECAT_ORG too: commands use its organization ahead of the stored one."
+    return note
+
+
+def _with_note(message: str, note: str | None) -> str:
+    return f"{message}\n{note}" if note else message
 
 
 async def _sign_in() -> dict:
@@ -855,6 +897,10 @@ async def _start_background_login() -> None:
     started_at = float(started["started_at"])
     expires_at = float(started["expires_at"])
     opened = _open_url(url)
+    # Said now, in the shell that started it: the background process has no
+    # terminal, and `auth status` reads the variable in whichever shell runs it.
+    # Nothing is stored yet, so any PIPECAT_TOKEN differs from what will be.
+    note = _environment_token_note(None, "the sign-in this login stores")
 
     if console.json_output:
         console.output_json(
@@ -865,8 +911,11 @@ async def _start_background_login() -> None:
                 "expires_at": _iso(expires_at),
                 "opened_browser": opened,
                 "check_command": STATUS_JSON_COMMAND,
+                "token_source": _token_source(None),
             }
         )
+        if note:
+            console.print(note)
         return
 
     if opened:
@@ -882,6 +931,8 @@ async def _start_background_login() -> None:
         f"{_minutes(LOGIN_TIMEOUT_SECONDS)}, until {_clock(expires_at)}. Check on it with:\n"
         f"  [bold]{STATUS_COMMAND}[/bold]"
     )
+    if note:
+        console.print(f"\n{note}")
 
 
 @synchronizer.create_blocking
@@ -904,6 +955,11 @@ async def login(
     # its sign-in too, to set one up with.
     with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
         sign_in = await _read_new_sign_in(tokens)
+    # The sign-in is stored whatever PIPECAT_TOKEN holds, for once it is unset.
+    # Until then commands in this shell keep using the variable, and each outcome
+    # says so.
+    token = sign_in.access_token
+    note = _environment_token_note(token)
     # A login started in the background while the browser was open would replace
     # this sign-in if its link were used: it is stopped first, under the lock that
     # orders the store with it and with a token refresh another command may make.
@@ -911,7 +967,11 @@ async def login(
         with pending_login.replacing_background_login():
             chosen = _store_sign_in(sign_in)
     except pending_login.PendingLoginError as e:
-        _fail(_could_not_stop_after_storing(e), "state_unavailable", outside={"signed_in": True})
+        _fail(
+            _with_note(_could_not_stop_after_storing(e), note),
+            "state_unavailable",
+            outside=_signed_in_json(token),
+        )
     if sign_in.lookup_error is not None:
         _fail_account_lookup(sign_in.lookup_error, signed_in=True)
 
@@ -920,11 +980,21 @@ async def login(
     if chosen is not None:
         if console.json_output:
             console.output_json(
-                {"signed_in": True, "organization": chosen.to_json(), "next_command": None}
+                {
+                    "signed_in": True,
+                    "organization": chosen.to_json(),
+                    "next_command": None,
+                    "token_source": _token_source(token),
+                }
             )
+            if note:
+                console.print(note)
             return
         console.success(
-            f"Authentication successful!\nActive organization: {_org_label(chosen)}\n{stored}"
+            _with_note(
+                f"Authentication successful!\nActive organization: {_org_label(chosen)}\n{stored}",
+                note,
+            )
         )
         return
 
@@ -933,7 +1003,7 @@ async def login(
     # Signed in, and the account has no organization yet: a new account. At a
     # terminal, set one up now; otherwise say what to run.
     if not console.json_output and stdin_is_interactive():
-        console.success(f"Signed in.\n{stored}")
+        console.success(_with_note(f"Signed in.\n{stored}", note))
         console.print(
             "\nYour account has no organization yet. Set one up now; "
             "your agents and secrets belong to it."
@@ -943,13 +1013,25 @@ async def login(
         return
 
     if console.json_output:
-        console.output_json({"signed_in": True, "organization": None, "next_command": next_command})
+        console.output_json(
+            {
+                "signed_in": True,
+                "organization": None,
+                "next_command": next_command,
+                "token_source": _token_source(token),
+            }
+        )
+        if note:
+            console.print(note)
         return
     console.success(
-        "Signed in. Your account has no organization yet. Set one up with:\n"
-        f"  [bold]{next_command}[/bold]\n"
-        "[dim]Leave out --org-name for a generated ID.[/dim]\n"
-        f"{stored}"
+        _with_note(
+            "Signed in. Your account has no organization yet. Set one up with:\n"
+            f"  [bold]{next_command}[/bold]\n"
+            "[dim]Leave out --org-name for a generated ID.[/dim]\n"
+            f"{stored}",
+            note,
+        )
     )
 
 
@@ -1826,8 +1908,11 @@ async def _use_pat_impl(token: str):
         )
 
     console.success(
-        f"Authenticated via PAT. Active organization: [bold]{account_name}[/bold]\n"
-        f"[dim]Credentials stored to [magenta]{user_config_path}[/magenta][/dim]"
+        _with_note(
+            f"Authenticated via PAT. Active organization: [bold]{account_name}[/bold]\n"
+            f"[dim]Credentials stored to [magenta]{user_config_path}[/magenta][/dim]",
+            _environment_token_note(token, "this Personal Access Token"),
+        )
     )
 
 

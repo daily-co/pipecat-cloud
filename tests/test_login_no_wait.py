@@ -486,8 +486,10 @@ class TestBackgroundLoginLifecycle:
             "expires_at",
             "opened_browser",
             "check_command",
+            "token_source",
         }
         assert started["status"] == "pending"
+        assert started["token_source"] == "stored"
         assert started["opened_browser"] is False
         assert started["check_command"] == "pipecat cloud --output json auth status"
         assert started["url"].startswith(fake.discovery["authorization_endpoint"])
@@ -808,6 +810,42 @@ class TestStartingTheBackgroundLogin:
         assert "Open this link in a browser" in result.output
         assert "waits up to 10 minutes, until" in result.output
         assert "pipecat cloud auth status" in result.output
+
+    def test_says_nothing_of_pipecat_token_when_it_is_not_set(self, fake, config_file, waiters):
+        result = invoke("login", "--no-wait", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert "PIPECAT_TOKEN" not in result.output
+
+    def test_with_pipecat_token_set_it_says_the_variable_stays_in_use(
+        self, fake, config_file, waiters, monkeypatch
+    ):
+        # The background process stores the sign-in later, with no terminal to
+        # say it on; this shell is where the variable is set.
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+
+        result = invoke("login", "--no-wait", output="plain")
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "PIPECAT_TOKEN is set, so commands in this shell keep using it, not the sign-in "
+            "this login stores, until you unset it."
+        ) in result.output
+        assert "PIPECAT_ORG" not in result.output
+
+    def test_json_names_the_token_source_and_the_words_go_to_stderr(
+        self, fake, config_file, waiters, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_TOKEN", "env-token")
+        monkeypatch.setenv("PIPECAT_ORG", "env-org")
+
+        result = invoke("login", "--no-wait")
+
+        assert result.exit_code == 0, result.output
+        started = jsonlib.loads(result.stdout)
+        assert (started["status"], started["token_source"]) == ("pending", "environment")
+        assert "PIPECAT_TOKEN is set" in result.stderr
+        assert "Unset PIPECAT_ORG too" in result.stderr
 
     def test_says_when_it_opened_the_browser(self, fake, config_file, waiters, monkeypatch):
         opened = []

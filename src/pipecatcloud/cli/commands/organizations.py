@@ -4,19 +4,23 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import sys
 
 import questionary
 import typer
 from loguru import logger
 from rich import box
+from rich.markup import escape
 from rich.table import Table
 
 from pipecatcloud._utils.async_utils import synchronizer
 from pipecatcloud._utils.auth_utils import NO_ORGANIZATION_MESSAGE, requires_login
 from pipecatcloud._utils.console_utils import console, stdin_is_interactive
 from pipecatcloud._utils.log_utils import describe_exception
+from pipecatcloud._utils.onboarding_utils import OrganizationRef
 from pipecatcloud.cli import PIPECAT_CLI_NAME
 from pipecatcloud.cli.api import API
+from pipecatcloud.cli.commands.auth import _org_label, _store_active_org
 from pipecatcloud.cli.commands.registry_keys import registry_keys_cli
 from pipecatcloud.cli.config import (
     config,
@@ -37,7 +41,11 @@ organization_cli.add_typer(properties_cli)
 
 
 # ---- Commands
-@organization_cli.command(name="select", help="Select an organization to use.")
+@organization_cli.command(
+    name="select",
+    help="Select an organization to use. With PIPECAT_TOKEN set, the choice is not saved; "
+    "the command shows how to set PIPECAT_ORG instead.",
+)
 @synchronizer.create_blocking
 @requires_login
 async def select(organization: str = typer.Option(None, "--organization", "-o")):
@@ -86,18 +94,47 @@ async def select(organization: str = typer.Option(None, "--organization", "-o"))
                 raise typer.Exit(1)
             selected_org = match["name"], match["verboseName"]
 
-        update_user_config(None, selected_org[0])
-        # _store_user_config(ctx.obj["token"], selected_org[0])
-
-        console.success(
-            f"Current organization set to [bold green]{selected_org[1]} [dim]({selected_org[0]})[/dim][/bold green]\n"
-            f"[dim]Default organization updated in {user_config_path}[/dim]"
-        )
+        org = OrganizationRef(selected_org[0], selected_org[1] or None)
+        # Not stored when the token came from PIPECAT_TOKEN: its account can be
+        # another than the credentials file's sign-in.
+        active_set = _store_active_org(org)
     except typer.Exit:
         raise
     except Exception:
         console.error("Unable to update user credentials. Please contact support.")
         raise typer.Exit(1)
+
+    if console.json_output:
+        console.output_json({"organization": org.to_json(), "active_organization_set": active_set})
+        if not active_set:
+            # The words go to stderr in json mode, beside the object's flag.
+            console.print(_select_with_environment(org))
+        return
+    if not active_set:
+        console.success(_select_with_environment(org))
+        return
+    console.success(
+        f"Current organization set to [bold green]{selected_org[1]} [dim]({selected_org[0]})[/dim][/bold green]\n"
+        f"[dim]Default organization updated in {user_config_path}[/dim]"
+    )
+
+
+def _select_with_environment(org: OrganizationRef) -> str:
+    """How to select the organization when the token came from PIPECAT_TOKEN,
+    which takes PIPECAT_ORG: the variable comes ahead of the credentials file."""
+    return (
+        f"{_org_label(org)} was not saved as your active organization, because the token "
+        "came from PIPECAT_TOKEN. Set PIPECAT_ORG to select it:\n"
+        f"  [bold]{escape(_set_variable_line('PIPECAT_ORG', org.name))}[/bold]"
+    )
+
+
+def _set_variable_line(name: str, value: str) -> str:
+    """The line that sets an environment variable in the current shell:
+    PowerShell's on Windows, a POSIX shell's elsewhere."""
+    if sys.platform == "win32":
+        return f'$env:{name} = "{value}"'
+    return f"export {name}={value}"
 
 
 @organization_cli.command(name="list", help="List organizations user is a member of.")
