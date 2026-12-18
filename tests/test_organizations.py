@@ -243,6 +243,11 @@ class TestSelectWithAnExplicitToken:
     The choice is not stored there: a later command without the variable would
     send the file's token for it, and the API would refuse it."""
 
+    @pytest.fixture(autouse=True)
+    def _posix_shell(self, monkeypatch):
+        # These check the POSIX line; the PowerShell one has its own test.
+        monkeypatch.setattr(organizations, "_on_windows", lambda: False)
+
     def test_a_named_organization_is_not_stored(self, config_file, monkeypatch):
         explicit_token(monkeypatch)
 
@@ -402,6 +407,11 @@ class TestDefaultKeyWithAnExplicitToken:
     account than the credentials file's sign-in. A default key is not stored
     there, which would make that organization the file's active one: the
     commands say how to set PIPECAT_DEFAULT_PUBLIC_KEY, read ahead of the file."""
+
+    @pytest.fixture(autouse=True)
+    def _posix_shell(self, monkeypatch):
+        # These check the POSIX line; the PowerShell one has its own test.
+        monkeypatch.setattr(organizations, "_on_windows", lambda: False)
 
     @pytest.fixture(autouse=True)
     def _env_token(self, config_file, monkeypatch):

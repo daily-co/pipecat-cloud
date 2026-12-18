@@ -187,10 +187,14 @@ def _select_not_saved(org: OrganizationRef, reason: str) -> str:
     )
 
 
+def _on_windows() -> bool:
+    return sys.platform == "win32"
+
+
 def _set_variable_line(name: str, value: str) -> str:
     """The line that sets an environment variable in the current shell:
     PowerShell's on Windows, a POSIX shell's elsewhere."""
-    if sys.platform == "win32":
+    if _on_windows():
         return f'$env:{name} = "{value}"'
     return f"export {name}={value}"
 
