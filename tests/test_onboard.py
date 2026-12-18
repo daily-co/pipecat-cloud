@@ -355,6 +355,67 @@ class TestOnboardJoinsInvitation:
         assert "no longer exists" in result.output
         assert "org" not in stored(config_file)
 
+    def test_a_null_organization_with_a_failed_lookup_is_still_gone(self, api_server, config_file):
+        # The API answers a null organization only when none it invited to exists.
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        api_server.route("POST", ONBOARDING, (200, {"user": {"id": "u1"}, "organization": None}))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 1
+        assert "no longer exists" in result.output
+        assert "org" not in stored(config_file)
+
+    @pytest.mark.parametrize("listed", [org_list(), (500, {"error": "Internal error"})])
+    def test_a_gone_invitations_trial_code_is_never_one_to_redeem_later(
+        self, api_server, config_file, listed
+    ):
+        api_server.route("GET", ORGS, org_list(), listed)
+        api_server.route("POST", ONBOARDING, (200, {"user": {"id": "u1"}, "organization": None}))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert "no longer exists" in error["error"]
+        assert error["trial_code"]["reason"] == "joined_existing_organization"
+
+    @pytest.mark.parametrize("answer", [{"outcome": "joined"}, {"outcome": "joined", "user": {}}])
+    def test_a_failed_lookup_is_not_reported_as_a_deleted_organization(
+        self, api_server, config_file, answer
+    ):
+        api_server.route("POST", ONBOARDING, (200, answer))
+
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        json_result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        assert "joined an organization through a pending invitation" in result.output
+        assert "could not be listed: Internal error" in result.output
+        assert "organizations select" in result.output
+        assert "no longer exists" not in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["reason"] == "organization_unknown"
+        assert error["organizations"] is None
+        assert error["trial_code"]["reason"] == "joined_existing_organization"
+
+    def test_a_failed_lookup_still_uses_the_organization_the_answer_names(
+        self, api_server, config_file
+    ):
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        api_server.route("POST", ONBOARDING, (200, joined("acme", "Acme")))
+        api_server.route("GET", billing_path("acme"), (200, READY))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 0, result.output
+        assert "Joined organization Acme (acme)" in result.output
+        assert stored(config_file)["org"] == "acme"
+
 
 class TestOnboardRefusesASecondOrganization:
     def test_an_account_with_an_organization_is_refused_without_creating(
@@ -380,14 +441,46 @@ class TestOnboardRefusesASecondOrganization:
         assert stored(config_file)["org"] == "acme"
         assert "Acme (acme) is now your active organization" in result.output
 
-    def test_a_stored_active_organization_is_left_alone(self, api_server, config_file, monkeypatch):
+    def test_a_stored_active_organization_the_account_holds_is_left_alone(
+        self, api_server, config_file, monkeypatch
+    ):
         write_config(config_file, 'token = "test-token"\norg = "beta"\n', monkeypatch)
-        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+        api_server.route("GET", ORGS, org_list(("acme", "Acme"), ("beta", "Beta")))
 
         result = invoke("onboard")
 
         assert result.exit_code == 1
         assert stored(config_file)["org"] == "beta"
+        assert "is now your active organization" not in result.output
+        assert "organizations select" not in result.output
+
+    def test_another_accounts_stored_organization_is_replaced_by_the_only_one(
+        self, api_server, config_file, monkeypatch
+    ):
+        # A sign-in whose organization lookup failed left the previous account's
+        # organization stored; the rerun after a lost answer replaces it.
+        write_config(config_file, 'token = "test-token"\norg = "beta"\n', monkeypatch)
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        result = invoke("onboard", output="json")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "acme"
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["active_organization"] == {"name": "acme", "verbose_name": "Acme"}
+        assert error["active_organization_set"] is True
+        assert "Acme (acme) is now your active organization" in error["error"]
+
+    def test_with_several_organizations_another_accounts_stored_one_is_not_replaced(
+        self, api_server, config_file, monkeypatch
+    ):
+        write_config(config_file, 'token = "test-token"\norg = "zeta"\n', monkeypatch)
+        api_server.route("GET", ORGS, org_list(("acme", "Acme"), ("beta", "Beta")))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "zeta"
         assert "organizations select" in result.output
 
     def test_with_several_organizations_it_says_how_to_choose(self, api_server, config_file):
@@ -773,6 +866,7 @@ class TestOnboardJson:
             "outcome": "created",
             "organization": {"name": "my-workspace", "verbose_name": "My Workspace"},
             "active_organization_set": True,
+            "pipecat_org_override": None,
             "joined_organizations": [],
             "other_organizations": [],
             "trial_code": {"applied": True, "reason": None, "message": None},
@@ -1249,6 +1343,113 @@ class TestOnboardOtherAnswers:
         assert payload["organization"] == {"name": "my-workspace", "verbose_name": "Mine"}
         assert stored(config_file)["org"] == "my-workspace"
 
+    def test_the_requested_id_is_found_in_the_list_and_gets_the_trial_code(
+        self, api_server, config_file
+    ):
+        # An organization that appeared between the check and the request is
+        # listed first; the trial code still goes to the one this run created.
+        api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme"), ("mine", "Mine")))
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+        api_server.route("POST", redeem_path("mine"), (200, {"trialCodeApplied": True}))
+        api_server.route("GET", billing_path("mine"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "mine", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 0, result.output
+        assert "Created organization Mine (mine)" in result.output
+        assert len(api_server.sent("POST", redeem_path("mine"))) == 1
+        assert api_server.sent("POST", redeem_path("acme")) == []
+        assert stored(config_file)["org"] == "mine"
+
+    def test_a_generated_id_is_the_accounts_only_organization(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list(), org_list(("brave-otter-1", "Default")))
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+        api_server.route("POST", redeem_path("brave-otter-1"), (200, {"trialCodeApplied": True}))
+        api_server.route("GET", billing_path("brave-otter-1"), (200, READY))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 0, result.output
+        assert len(api_server.sent("POST", redeem_path("brave-otter-1"))) == 1
+        assert stored(config_file)["org"] == "brave-otter-1"
+
+    @pytest.mark.parametrize(
+        "args, listed",
+        [
+            # The ID sent is not listed; the only organization listed is another.
+            (["--org-name", "mine"], [("acme", "Acme")]),
+            # A generated ID, and more than one organization to choose from.
+            ([], [("acme", "Acme"), ("brave-otter-1", "Default")]),
+        ],
+    )
+    def test_an_organization_that_cannot_be_identified_is_not_used(
+        self, api_server, config_file, args, listed
+    ):
+        api_server.route("GET", ORGS, org_list(), org_list(*listed))
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+
+        result = invoke("onboard", *args, "--trial-code", "TRIAL-1")
+
+        assert result.exit_code == 1
+        assert "Your organization was set up, but the answer did not name it" in result.output
+        assert "organizations select" in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert [r for r in api_server.requests if r["path"].endswith("/redeem-trial-code")] == []
+        assert "org" not in stored(config_file)
+
+    def test_json_lists_the_organizations_to_choose_from(self, api_server, config_file):
+        api_server.route(
+            "GET", ORGS, org_list(), org_list(("acme", "Acme"), ("brave-otter-1", "Default"))
+        )
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+
+        result = invoke("onboard", output="json")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "organization_unknown"
+        assert error["organizations"] == [
+            {"name": "acme", "verbose_name": "Acme"},
+            {"name": "brave-otter-1", "verbose_name": "Default"},
+        ]
+
+    def test_an_organization_not_listed_yet_says_to_check_again(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1")
+        json_result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        assert "your account lists no organization yet" in result.output
+        assert "organizations list in a minute" in result.output
+        assert "organizations select" not in result.output
+        assert "do not show which one" not in result.output
+        assert "The trial code was not redeemed" in result.output
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(json_result.stdout)["error"]
+        assert error["organizations"] == []
+        assert error["trial_code"]["reason"] == "organization_unknown"
+
+    def test_an_unnamed_organization_and_a_failed_lookup_say_so(self, api_server, config_file):
+        api_server.route("GET", ORGS, org_list(), (500, {"error": "Internal error"}))
+        api_server.route("POST", ONBOARDING, (200, {"outcome": "created"}))
+
+        result = invoke("onboard", "--org-name", "mine", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["reason"] == "organization_unknown"
+        assert error["organizations"] is None
+        assert error["trial_code"] == {
+            "applied": False,
+            "reason": "organization_unknown",
+            "message": None,
+        }
+        assert "could not be listed: Internal error" in error["error"]
+        assert api_server.sent("POST", redeem_path("mine")) == []
+        assert "org" not in stored(config_file)
+
     def test_a_join_says_the_display_name_was_not_used(self, api_server, config_file):
         api_server.route("GET", ORGS, org_list(), org_list(("acme", "Acme")))
         api_server.route("POST", ONBOARDING, (200, joined("acme", "Acme")))
@@ -1683,6 +1884,21 @@ class TestAnExplicitTokenDoesNotStoreItsOrganization:
         assert error["active_organization_set"] is False
         assert "PIPECAT_ORG=acme" in error["error"]
 
+    def test_a_rerun_names_the_only_organization_over_the_files_own(
+        self, api_server, config_file, monkeypatch
+    ):
+        # The file's organization belongs to the file's sign-in, not the token's
+        # account: the rerun says how to select the account's only one, and
+        # leaves the file alone.
+        self._env_token(config_file, monkeypatch, 'token = "file-token"\norg = "file-org"\n')
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "file-org"
+        assert "PIPECAT_ORG=acme" in result.output
+
     def test_the_stored_token_given_as_the_variable_is_the_stored_sign_in(
         self, api_server, config_file, monkeypatch
     ):
@@ -1806,3 +2022,116 @@ class TestAnExplicitOnboardingOutcome:
         assert "Created organization Mine (my-workspace)" in result.output
         assert len(api_server.sent("POST", redeem_path("my-workspace"))) == 1
         assert "Trial code applied" in result.output
+
+
+class TestPipecatOrgNamingAnotherOrganization:
+    """Commands use PIPECAT_ORG before the credentials file's active
+    organization, so while it names another one, onboarding says so rather than
+    calling the new organization active."""
+
+    def test_the_new_organization_is_stored_and_the_override_named(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_ORG", "other-org")
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace")
+
+        assert result.exit_code == 0, result.output
+        assert stored(config_file)["org"] == "my-workspace"
+        assert "It is now your active organization" not in result.output
+        assert "PIPECAT_ORG is set to 'other-org'" in result.output
+        assert "PIPECAT_ORG=my-workspace" in result.output
+
+    def test_json_keeps_one_object_on_stdout(self, api_server, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "other-org")
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert payload["active_organization_set"] is True
+        assert payload["pipecat_org_override"] == "other-org"
+        assert "PIPECAT_ORG is set to 'other-org'" in result.stderr
+
+    def test_naming_the_new_organization_is_no_override(self, api_server, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "my-workspace")
+        api_server.route("GET", ORGS, org_list())
+        api_server.route("POST", ONBOARDING, (200, created("my-workspace", "Mine")))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        assert jsonlib.loads(result.stdout)["pipecat_org_override"] is None
+        assert "PIPECAT_ORG is set" not in result.stderr
+
+    def test_a_rerun_that_makes_the_only_organization_active_names_the_override(
+        self, api_server, config_file, monkeypatch
+    ):
+        monkeypatch.setenv("PIPECAT_ORG", "other-org")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        result = invoke("onboard", output="json")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "acme"
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["active_organization_set"] is True
+        assert error["pipecat_org_override"] == "other-org"
+        assert "is now your active organization" not in error["error"]
+        assert "PIPECAT_ORG is set to 'other-org'" in error["error"]
+
+    def test_a_rerun_reports_the_organization_pipecat_org_names(
+        self, api_server, config_file, monkeypatch
+    ):
+        # The file names none of the account's organizations; commands use the
+        # one PIPECAT_ORG names, so that one is reported, not a choice to make.
+        monkeypatch.setenv("PIPECAT_ORG", "acme")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme"), ("beta", "Beta")))
+
+        result = invoke("onboard", "--trial-code", "TRIAL-1", output="json")
+
+        assert result.exit_code == 1
+        assert "org" not in stored(config_file)
+        error = jsonlib.loads(result.stdout)["error"]
+        assert error["active_organization"] == {"name": "acme", "verbose_name": "Acme"}
+        assert error["active_organization_set"] is False
+        assert error["pipecat_org_override"] is None
+        assert error["billing_url"] == "https://pipecat.daily.co/acme/settings/billing"
+        assert "organizations select" not in error["error"]
+
+    def test_a_rerun_replaces_another_accounts_file_organization_whatever_pipecat_org_says(
+        self, api_server, config_file, monkeypatch
+    ):
+        # The file is what the rerun may change, so it is the file's organization
+        # that is checked against the account's, not PIPECAT_ORG's.
+        write_config(config_file, 'token = "test-token"\norg = "beta"\n', monkeypatch)
+        monkeypatch.setenv("PIPECAT_ORG", "acme")
+        api_server.route("GET", ORGS, org_list(("acme", "Acme")))
+
+        result = invoke("onboard")
+
+        assert result.exit_code == 1
+        assert stored(config_file)["org"] == "acme"
+        assert "Acme (acme) is now your active organization" in result.output
+
+    def test_an_unrecognized_answer_names_the_override(self, api_server, config_file, monkeypatch):
+        monkeypatch.setenv("PIPECAT_ORG", "other-org")
+        api_server.route("GET", ORGS, org_list(), org_list(("my-workspace", "Mine")))
+        api_server.route("POST", ONBOARDING, (200, {}))
+        api_server.route("GET", billing_path("my-workspace"), (200, READY))
+
+        result = invoke("onboard", "--org-name", "my-workspace", output="json")
+
+        assert result.exit_code == 0, result.output
+        payload = jsonlib.loads(result.stdout)
+        assert payload["outcome"] == "unknown"
+        assert payload["pipecat_org_override"] == "other-org"
+        assert stored(config_file)["org"] == "my-workspace"
+        assert "PIPECAT_ORG is set to 'other-org'" in result.stderr
