@@ -41,6 +41,10 @@ _SETTINGS = {
     "agent_profiles_path": _Setting("/v1/organizations/{org}/agent-profiles"),
     "properties_path": _Setting("/v1/organizations/{org}/properties"),
     "spend_limit_path": _Setting("/v1/organizations/{org}/spend-limit"),
+    # Whether the organization can start sessions as far as billing goes (a card
+    # on file or an active trial), and redeeming a trial code on it.
+    "billing_status_path": _Setting("/v1/organizations/{org}/billing/status"),
+    "redeem_trial_code_path": _Setting("/v1/organizations/{org}/billing/redeem-trial-code"),
     "builds_path": _Setting("/v1/organizations/{org}/builds"),
     # GitHub App integration (PCC-933). The org-scoped management endpoints
     # and the per-environment repo binding. An agent has exactly one

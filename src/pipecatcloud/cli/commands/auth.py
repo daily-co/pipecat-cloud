@@ -8,22 +8,41 @@ import asyncio
 import base64
 import hashlib
 import os
+import re
 import secrets
+import shlex
 import time
 import urllib.parse
 import webbrowser
-from typing import Any
+from typing import Any, NoReturn
 
 import aiohttp
+import questionary
 import typer
 from loguru import logger
 from rich.columns import Columns
+from rich.markup import escape
+from rich.text import Text
 
 from pipecatcloud.__version__ import version as _cli_version
 from pipecatcloud._utils.async_utils import synchronizer
-from pipecatcloud._utils.auth_utils import requires_login
-from pipecatcloud._utils.console_utils import console
+from pipecatcloud._utils.auth_utils import ONBOARD_COMMAND, requires_login, requires_token
+from pipecatcloud._utils.console_utils import console, stdin_is_interactive
 from pipecatcloud._utils.log_utils import describe_exception
+from pipecatcloud._utils.onboarding_utils import (
+    AccountLookupError,
+    OnboardOutcome,
+    OrganizationRef,
+    TrialCodeResult,
+    billing_link,
+    fetch_billing_status,
+    list_account_organizations,
+    onboarding_answer_outcome,
+    redeem_trial_code,
+    validate_org_name,
+    validate_trial_code,
+)
+from pipecatcloud.cli import PIPECAT_CLI_NAME
 from pipecatcloud.cli.api import API
 from pipecatcloud.cli.config import (
     config,
@@ -31,6 +50,7 @@ from pipecatcloud.cli.config import (
     update_user_config,
     user_config_path,
 )
+from pipecatcloud.config import DEFAULT_DASHBOARD_HOST
 
 auth_cli = typer.Typer(name="auth", help="Manage Pipecat Cloud credentials", no_args_is_help=True)
 
@@ -43,6 +63,10 @@ USER_AGENT = f"PipecatCloudCLI/{_cli_version}"
 CALLBACK_HOST = "127.0.0.1"
 CALLBACK_PORTS = [8400, 8401, 8402, 8403, 8404]
 CALLBACK_PATH = "/oauth_callback"
+
+# How long `auth login` waits for the browser to come back. Signing up takes
+# longer than signing in: an email code to read, a password to choose.
+LOGIN_TIMEOUT_SECONDS = 600
 
 
 async def _fetch_oauth_config() -> dict:
@@ -351,11 +375,58 @@ async def refresh_access_token(refresh_token: str) -> dict | None:
 # ---- Login ----
 
 
-@auth_cli.command(name="login", help="Login to Pipecat Cloud")
-@synchronizer.create_blocking
-async def login():
-    active_org = config.get("org")
+def _minutes(seconds: int) -> str:
+    minutes = seconds // 60
+    return f"{minutes} minute{'' if minutes == 1 else 's'}"
 
+
+def _fail(
+    message: str,
+    reason: str,
+    exit_code: int = 1,
+    outside: dict | None = None,
+    **details: Any,
+) -> NoReturn:
+    """Report a failure the CLI itself found, and exit. In json mode the error
+    object goes to stdout, as an API error's does, and the words to stderr.
+    `details` go inside the error object; `outside` beside it."""
+    if console.json_output:
+        plain = Text.from_markup(message).plain
+        console.output_json(
+            {"error": {"error": plain, "reason": reason, **details}, **(outside or {})}
+        )
+    console.error(message)
+    raise typer.Exit(exit_code)
+
+
+def _lookup_detail(e: AccountLookupError) -> str:
+    """The end of a sentence about a failed lookup: the API's words, if any."""
+    message = e.error.get("error") if isinstance(e.error, dict) else None
+    return f": {escape(str(message).rstrip('.'))}." if message else "."
+
+
+def _fail_account_lookup(e: AccountLookupError, signed_in: bool = False) -> NoReturn:
+    """Report organizations that could not be read. `signed_in` is for `login`,
+    whose sign-in is stored by then: the JSON says so beside the error."""
+    if e.unauthorized and not signed_in:
+        if console.json_output:
+            console.output_json({"error": e.error})
+        console.unauthorized()
+        raise typer.Exit(1)
+    detail = _lookup_detail(e)
+    if not signed_in:
+        _fail(f"Could not read your account's organizations{detail}", "organizations_unavailable")
+    _fail(
+        f"Signed in, but could not read your account's organizations{detail}\n"
+        "Your sign-in is stored and your active organization is unchanged. Run "
+        f"[bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again.",
+        "unauthorized" if e.unauthorized else "organizations_unavailable",
+        outside={"signed_in": True},
+    )
+
+
+async def _sign_in() -> dict:
+    """Run the browser sign-in (OAuth with PKCE) and return the token answer."""
     # Discover OAuth config from the API server — no hardcoded provider values.
     try:
         oauth_config = await _fetch_oauth_config()
@@ -405,12 +476,21 @@ async def login():
             console.print(
                 f"\nOpen this URL in your browser to authenticate:\n[blue]{authorize_url}[/blue]\n"
             )
+        console.print(
+            "[dim]Sign in, or sign up for a new account, in the browser. "
+            f"Waiting up to {_minutes(LOGIN_TIMEOUT_SECONDS)}...[/dim]"
+        )
 
         # Wait for callback
         try:
-            auth_code, returned_state = await asyncio.wait_for(result_future, timeout=120.0)
+            auth_code, returned_state = await asyncio.wait_for(
+                result_future, timeout=LOGIN_TIMEOUT_SECONDS
+            )
         except TimeoutError:
-            console.error("Authentication timed out.")
+            console.error(
+                f"Authentication timed out after {_minutes(LOGIN_TIMEOUT_SECONDS)}. "
+                f"Run [bold]{PIPECAT_CLI_NAME} auth login[/bold] to try again."
+            )
             raise typer.Exit(1)
 
         if not auth_code:
@@ -424,7 +504,7 @@ async def login():
 
         # Exchange code for tokens
         try:
-            tokens = await _exchange_code(
+            return await _exchange_code(
                 token_url, client_id, auth_code, code_verifier, redirect_uri
             )
         except RuntimeError as e:
@@ -434,39 +514,801 @@ async def login():
     finally:
         await runner.cleanup()
 
+
+@synchronizer.create_blocking
+async def login():
+    active_org = config.get("org")
+
+    tokens = await _sign_in()
+
     access_token = tokens["access_token"]
-    refresh_token = tokens.get("refresh_token")
+    # An answer without a refresh token must not leave the previous sign-in's in
+    # place: the client would refresh with it, as whichever account it was.
+    refresh_token = tokens.get("refresh_token") or ""
     expires_in = tokens.get("expires_in", 86400)
     token_expires_at = time.time() + expires_in
 
-    # Fetch user's organization
-    try:
-        account_name, account_name_verbose = await _get_account_org(access_token, active_org)
-        if account_name is None:
-            console.error(
-                "Account has no associated organization. "
-                "Have you completed the onboarding process? "
-                "Please first sign in via the web dashboard."
-            )
-            raise typer.Exit(1)
-    except typer.Exit:
-        raise
-    except Exception:
-        console.error("Failed to retrieve account information.")
-        raise typer.Exit(1)
-
-    # Store credentials
+    # Store the sign-in before reading the account: the API client refreshes a
+    # token by the expiry stored with it, and an account with no organization
+    # yet keeps its sign-in too, to set one up with. The active organization is
+    # changed only once the new account's list is read: set from it, or removed
+    # when the account has none. If the list can't be read it stays as it was;
+    # should it belong to another account, the API refuses it.
     update_user_config(
         token=access_token,
-        active_org=account_name,
         refresh_token=refresh_token,
         token_expires_at=token_expires_at,
     )
+    API.token = access_token
 
+    try:
+        with console.status("[dim]Reading your account...[/dim]", spinner="dots"):
+            organizations = await list_account_organizations(API)
+    except AccountLookupError as e:
+        _fail_account_lookup(e, signed_in=True)
+
+    stored = f"[dim]Account details stored to [magenta]{user_config_path}[/magenta][/dim]"
+
+    if organizations:
+        chosen = next((o for o in organizations if o.name == active_org), organizations[0])
+        update_user_config(active_org=chosen.name)
+        if console.json_output:
+            console.output_json(
+                {"signed_in": True, "organization": chosen.to_json(), "next_command": None}
+            )
+            return
+        console.success(
+            f"Authentication successful!\nActive organization: {_org_label(chosen)}\n{stored}"
+        )
+        return
+
+    update_user_config(clear_active_org=True)
+    next_command = f"{ONBOARD_COMMAND} --org-name <org-id>"
+
+    # Signed in, and the account has no organization yet: a new account. At a
+    # terminal, set one up now; otherwise say what to run.
+    if not console.json_output and stdin_is_interactive():
+        console.success(f"Signed in.\n{stored}")
+        console.print(
+            "\nYour account has no organization yet. Set one up now; "
+            "your agents and secrets belong to it."
+        )
+        outcome = await _onboard_account(None, None, None, prompt=True)
+        _render_onboard_outcome(outcome)
+        return
+
+    if console.json_output:
+        console.output_json({"signed_in": True, "organization": None, "next_command": next_command})
+        return
     console.success(
-        "Authentication successful!\n"
-        f"[dim]Account details stored to [magenta]{user_config_path}[/magenta][/dim]"
+        "Signed in. Your account has no organization yet. Set one up with:\n"
+        f"  [bold]{next_command}[/bold]\n"
+        "[dim]Leave out --org-name for a generated ID.[/dim]\n"
+        f"{stored}"
     )
+
+
+# `signup` is the same command: the browser page that signs you in also offers
+# to create an account.
+auth_cli.command(
+    name="login",
+    help="Sign in to Pipecat Cloud. New accounts can sign up on the same browser page.",
+)(login)
+auth_cli.command(
+    name="signup",
+    help="Sign up or sign in to Pipecat Cloud. The same as login.",
+)(login)
+
+
+# ----- Onboard -----
+
+
+def _org_label(org: OrganizationRef) -> str:
+    if org.verbose_name:
+        return f"[bold]{escape(org.verbose_name)}[/bold] ({org.name})"
+    return f"[bold]{org.name}[/bold]"
+
+
+def _store_active_org(org: OrganizationRef) -> bool:
+    """Store the organization as the active one, and say whether it was.
+
+    Only for the sign-in stored in the credentials file. A token given as
+    PIPECAT_TOKEN can belong to another account than the file's, and its
+    organization stored there would later be sent with the file's token, which
+    the API refuses.
+    """
+    if not API.uses_stored_sign_in():
+        return False
+    update_user_config(active_org=org.name)
+    return True
+
+
+def _active_org_not_stored(org: OrganizationRef, subject: str = "It") -> str:
+    return (
+        f"{subject} was not saved as your active organization, because the token came from "
+        f"PIPECAT_TOKEN. Set PIPECAT_ORG={org.name} to select it."
+    )
+
+
+def _org_env_override(org: OrganizationRef) -> str | None:
+    """The organization PIPECAT_ORG names, when it is set to another than `org`.
+    Commands use PIPECAT_ORG before the credentials file's active organization."""
+    name = os.environ.get("PIPECAT_ORG")
+    return name if name and name != org.name else None
+
+
+def _active_org_overridden(org: OrganizationRef, override: str, subject: str = "It") -> str:
+    return (
+        f"{subject} was saved as your active organization, but PIPECAT_ORG is set to "
+        f"'{escape(override)}', and commands use that one while it is set. Unset PIPECAT_ORG, "
+        f"or set PIPECAT_ORG={org.name}, to use {org.name}."
+    )
+
+
+# A PowerShell word that needs no quotes: it can't start a parameter, a
+# variable, a splat or an expression.
+_POWERSHELL_BARE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# PowerShell reads each of these as a single quote, ending a quoted string.
+_POWERSHELL_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _powershell_quote(value: str) -> str:
+    """A value quoted for PowerShell: a single-quoted string is taken
+    literally ($ and backticks included), with each single quote doubled."""
+    if _POWERSHELL_BARE.fullmatch(value):
+        return value
+    quoted = "".join(c * 2 if c in _POWERSHELL_SINGLE_QUOTES else c for c in value)
+    return f"'{quoted}'"
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _shell_quote(value: str) -> str:
+    """A value quoted for the shell the command is likely run from: PowerShell
+    on Windows, a POSIX shell elsewhere."""
+    if _on_windows():
+        return _powershell_quote(value)
+    return shlex.quote(value)
+
+
+def _onboard_command(org_name: str | None, display_name: str | None, trial_code: str | None) -> str:
+    """This run's onboard command with its options. A trial code is shown as a
+    placeholder: the output can end up in logs and transcripts."""
+    parts = [ONBOARD_COMMAND]
+    if org_name:
+        parts += ["--org-name", _shell_quote(org_name)]
+    if display_name:
+        parts += ["--display-name", _shell_quote(display_name)]
+    if trial_code:
+        parts += ["--trial-code", "<trial-code>"]
+    return " ".join(parts)
+
+
+def _rerun_hint(org_name: str | None, display_name: str | None, trial_code: str | None) -> str:
+    """What to do after an answer that was lost or could not be read: look
+    first, and run the same command again only when no organization is listed.
+    A listed organization shows membership only: a request with an ID can join
+    an invitation to it as well as create it. A bare rerun is not the advice:
+    without the options it could set up a different organization."""
+    if org_name:
+        found = f"If '{org_name}' is listed, your account belongs to it."
+    else:
+        found = "If an organization is listed, your account belongs to it."
+    lines = [
+        f"Check first with [bold]{PIPECAT_CLI_NAME} organizations list[/bold].",
+        f"{found} {_choose_org_hint('it')}",
+    ]
+    env_org = os.environ.get("PIPECAT_ORG")
+    if env_org and API.uses_stored_sign_in():
+        lines.append(
+            f"PIPECAT_ORG is set to '{escape(env_org)}', and commands use that organization "
+            "while it is set."
+        )
+    if trial_code:
+        if org_name:
+            known = f"If you know it created '{org_name}', redeem the code on its billing page"
+            where = billing_link(org_name, None, config.get("dashboard_host"))
+        else:
+            known = (
+                "If you know it created one, redeem the code on that organization's billing "
+                "page in the dashboard"
+            )
+            where = config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
+        lines.append(
+            "The trial code was not redeemed. It applies only to an organization this request "
+            f"created, and the list can't show that. {known}:\n{escape(where)}"
+        )
+    command = _onboard_command(org_name, display_name, trial_code)
+    lines.append(
+        "If no organization is listed, run the same command again:\n"
+        f"  [bold]{escape(command)}[/bold]"
+    )
+    return "\n".join(lines)
+
+
+def _choose_org_hint(what: str) -> str:
+    """How to choose an organization: `organizations select` stores the choice
+    for the credentials file's sign-in, so a PIPECAT_TOKEN user sets PIPECAT_ORG."""
+    if API.uses_stored_sign_in():
+        return f"Run [bold]{PIPECAT_CLI_NAME} organizations select[/bold] to choose {what}."
+    return (
+        f"Run [bold]{PIPECAT_CLI_NAME} organizations list[/bold] and set PIPECAT_ORG to "
+        f"choose {what}; the token came from PIPECAT_TOKEN."
+    )
+
+
+def _org_name_param(value: str | None) -> str | None:
+    """Check --org-name against the API's rule. Typer's own wording for a bad
+    value changes between releases, so the message is this CLI's."""
+    if value is None:
+        return value
+    value = value.strip()
+    problem = validate_org_name(value)
+    if problem:
+        raise typer.BadParameter(problem)
+    return value
+
+
+def _trial_code_param(value: str | None) -> str | None:
+    if value is None:
+        return value
+    value = value.strip()
+    problem = validate_trial_code(value)
+    if problem:
+        raise typer.BadParameter(problem)
+    return value
+
+
+def _validate_prompted_org_name(value: str) -> bool | str:
+    value = value.strip()
+    if not value:
+        return True
+    return validate_org_name(value) or True
+
+
+async def _ask(question) -> str:
+    answer = await question.ask_async()
+    if answer is None:
+        console.print(
+            "[yellow]No organization was set up.[/yellow] "
+            f"Run [bold]{ONBOARD_COMMAND}[/bold] when you're ready."
+        )
+        raise typer.Exit(1)
+    return answer.strip()
+
+
+async def _prompt_for_org_name() -> str | None:
+    """Ask for the organization ID, the way the dashboard does. Blank means a
+    generated one."""
+    answer = await _ask(
+        questionary.text(
+            "Organization ID (permanent; lowercase letters, numbers and hyphens; "
+            "Enter for a generated ID):",
+            validate=_validate_prompted_org_name,
+        )
+    )
+    return answer or None
+
+
+async def _prompt_for_display_name() -> str | None:
+    answer = await _ask(
+        questionary.text("Organization name, shown in the dashboard (Enter to skip):")
+    )
+    return answer or None
+
+
+async def _refuse_if_account_has_organization(
+    trial_code: str | None = None, org_name: str | None = None
+) -> None:
+    """Stop when the account already belongs to an organization.
+
+    The API creates an organization every time onboarding is asked, whatever
+    the account has, so this check is what makes a second run safe: a retry
+    after an answer was lost, when the first run may have created one. Such a
+    retry still finishes what it safely can: when the account has exactly one
+    organization and the active one is not it (none is stored, or the one
+    stored is another account's, left from an earlier sign-in), that one
+    becomes active, provided it can be the one asked for: no ID was given
+    (`org_name`), or it has that ID. Another one is left as it is, since it
+    is not what this run set out to set up. A trial code is never redeemed
+    here; the billing page is where to redeem it.
+    """
+    try:
+        with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
+            organizations = await list_account_organizations(API)
+    except AccountLookupError as e:
+        _fail_account_lookup(e)
+    if not organizations:
+        return
+
+    # For the stored sign-in, the file's active organization is what this may
+    # change. Commands read PIPECAT_ORG first: when it names another organization
+    # than the file's, that is reported beside it, and when the file names none
+    # of the account's, the one PIPECAT_ORG names is reported as active. A token
+    # from PIPECAT_TOKEN has nothing stored for it, so what counts is what
+    # commands would use.
+    if API.uses_stored_sign_in():
+        active_name = config.get("org", use_env=False)
+    else:
+        active_name = config.get("org")
+    active_set = False
+    not_stored = False
+    only = organizations[0] if len(organizations) == 1 else None
+    if (
+        only is not None
+        and active_name != only.name
+        and (org_name is None or org_name == only.name)
+    ):
+        active_name = organizations[0].name
+        active_set = _store_active_org(organizations[0])
+        not_stored = not active_set
+    active = next((o for o in organizations if o.name == active_name), None)
+    if active is None:
+        env_name = os.environ.get("PIPECAT_ORG")
+        active = next((o for o in organizations if o.name == env_name), None)
+    override = _org_env_override(active) if active and not not_stored else None
+    dashboard_host = config.get("dashboard_host")
+    link = billing_link(active.name, None, dashboard_host) if active else None
+
+    names = ", ".join(_org_label(o) for o in organizations)
+    lines = [
+        f"Your account already belongs to an organization: {names}. "
+        "Onboarding sets up a first organization only."
+    ]
+    if active and not_stored:
+        lines.append(_active_org_not_stored(active, _org_label(active)))
+    elif active and override:
+        lines.append(_active_org_overridden(active, override, _org_label(active)))
+    elif active and active_set:
+        lines.append(f"{_org_label(active)} is now your active organization.")
+    elif active is None:
+        lines.append(f"[dim]{_choose_org_hint('the active one')}[/dim]")
+    trial = None
+    if trial_code:
+        trial = TrialCodeResult(False, "has_organization")
+        where = link or (dashboard_host or DEFAULT_DASHBOARD_HOST)
+        lines.append(
+            f"The trial code was not redeemed. Redeem it on the billing page:\n{escape(where)}"
+        )
+    _fail(
+        "\n".join(lines),
+        "has_organization",
+        organizations=[o.to_json() for o in organizations],
+        active_organization=active.to_json() if active else None,
+        active_organization_set=active_set,
+        pipecat_org_override=override,
+        trial_code=trial.to_json() if trial else None,
+        billing_url=link,
+    )
+
+
+def _refuse_personal_access_token() -> None:
+    """Onboarding takes only a browser sign-in; the API refuses a PAT."""
+    if (API.token or "").startswith("pcc_pat_"):
+        _fail(
+            "Setting up an organization needs a browser sign-in, not a Personal Access "
+            f"Token. Run [bold]{PIPECAT_CLI_NAME} auth login[/bold] first.",
+            "browser_sign_in_required",
+        )
+
+
+# A gateway's answer to the onboarding request is not the API's: the API may
+# still have finished creating the organization behind it.
+_GATEWAY_STATUSES = (502, 503, 504)
+
+
+async def _create_or_join(
+    org_name: str | None, display_name: str | None, trial_code: str | None, prompt: bool
+) -> tuple[dict, str | None]:
+    """POST the onboarding request, listing the account's organizations right
+    before every attempt. When prompting, an ID the API refuses (taken or
+    reserved) is asked for again. Returns the answer and the ID sent."""
+    while True:
+        await _refuse_if_account_has_organization(trial_code, org_name)
+        _refuse_personal_access_token()
+        with console.status("[dim]Setting up your organization...[/dim]", spinner="dots"):
+            data, error = await API.bubble_error().onboarding(
+                name=org_name, verbose_name=display_name
+            )
+        if not error:
+            return data or {}, org_name
+        status = API.error_status
+        if status in _GATEWAY_STATUSES or (API.no_response() and not API.request_never_sent):
+            what = f"failed with status {status} at a gateway" if status else "got no answer"
+            _fail(
+                f"The request to set up your organization {what}, so it may or may not "
+                f"have created one.\n{_rerun_hint(org_name, display_name, trial_code)}",
+                "no_response",
+                status=status,
+                retry_command=_onboard_command(org_name, display_name, trial_code),
+            )
+        API.print_error()
+        if prompt and status == 400:
+            org_name = await _prompt_for_org_name()
+            continue
+        raise typer.Exit(1)
+
+
+async def _list_after_onboarding() -> tuple[list[OrganizationRef], AccountLookupError | None]:
+    """The account's organizations, and the error when they could not be read.
+    An empty list is evidence only when the error is None."""
+    try:
+        return await list_account_organizations(API), None
+    except AccountLookupError as e:
+        return [], e
+
+
+def _created_organization(
+    listed: list[OrganizationRef], org_name: str | None
+) -> OrganizationRef | None:
+    """Which listed organization this run created, or None when the list does
+    not settle it. The API gives a new organization the ID it was sent, so only
+    that ID counts. A generated ID can't be told from the list: a membership
+    that appeared since the check (an invitation accepted meanwhile, say) could
+    be the only one listed while the new organization is not yet."""
+    if org_name is None:
+        return None
+    return next((o for o in listed if o.name == org_name), None)
+
+
+def _fail_organization_unknown(
+    created: bool,
+    org_name: str | None,
+    listed: list[OrganizationRef],
+    lookup_error: AccountLookupError | None,
+    trial_code: str | None,
+    invitation_gone: bool,
+) -> NoReturn:
+    """The request succeeded, but which organization it set up can't be told.
+    Nothing is stored as active and no trial code is redeemed: either could
+    land on an organization this run did not set up.
+
+    An invitation's organization is reported gone only when the answer says so,
+    with an organization of null: the API sends that when none of the invited
+    organizations exists. An empty list is no such evidence, since a brand-new
+    account's list can read as empty (see `list_account_organizations`)."""
+    hint = _choose_org_hint("it")
+    names = ", ".join(_org_label(o) for o in listed)
+    if created:
+        lead = "Your organization was set up, but the answer did not name it"
+    else:
+        lead = (
+            "Your account joined an organization through a pending invitation, but the "
+            "answer did not name it"
+        )
+    if not created and invitation_gone:
+        lines = [
+            "Your account was invited to an organization that no longer exists, so no "
+            "organization was set up. Ask for a new invitation."
+        ]
+        if listed:
+            lines.append(f"Your account belongs to: {names}. {_choose_org_hint('one')}")
+    elif lookup_error is not None:
+        lines = [
+            f"{lead}, and your organizations could not be listed{_lookup_detail(lookup_error)}",
+            hint,
+        ]
+    elif not listed:
+        lines = [
+            f"{lead}, and your account lists no organization yet. Run "
+            f"[bold]{PIPECAT_CLI_NAME} organizations list[/bold] in a minute to check again."
+        ]
+    elif org_name is not None:
+        # Every listed organization is another than the one created: none to choose.
+        lines = [
+            f"{lead}, and '{org_name}' is not listed yet. Run "
+            f"[bold]{PIPECAT_CLI_NAME} organizations list[/bold] in a minute to check again."
+        ]
+    else:
+        lines = [f"{lead}, and your organizations do not show which one it is: {names}. {hint}"]
+    trial = None
+    if trial_code:
+        # A joined organization was set up by someone else: never one to redeem on.
+        reason = "organization_unknown" if created else "joined_existing_organization"
+        trial = TrialCodeResult(False, reason)
+    if trial and created:
+        host = config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
+        lines.append(
+            "The trial code was not redeemed. Redeem it on the organization's billing page "
+            f"in the dashboard:\n{escape(host)}"
+        )
+    elif trial:
+        lines.append("The trial code was not redeemed.")
+    _fail(
+        "\n".join(lines),
+        "organization_unknown",
+        # Null when the account's organizations could not be listed.
+        organizations=None if lookup_error else [o.to_json() for o in listed],
+        trial_code=trial.to_json() if trial else None,
+    )
+
+
+async def _onboard_account(
+    org_name: str | None,
+    display_name: str | None,
+    trial_code: str | None,
+    prompt: bool,
+) -> OnboardOutcome:
+    """Set up the signed-in account's first organization, make it the active
+    one, redeem a trial code on it, and read its billing status."""
+    if prompt:
+        # Before asking anything, so an account that can't onboard isn't asked.
+        await _refuse_if_account_has_organization(trial_code, org_name)
+        _refuse_personal_access_token()
+        if org_name is None:
+            org_name = await _prompt_for_org_name()
+        if display_name is None:
+            display_name = await _prompt_for_display_name()
+
+    data, org_name = await _create_or_join(org_name, display_name, trial_code, prompt)
+
+    outcome = onboarding_answer_outcome(data)
+    if outcome is None:
+        return await _onboarding_outcome_unknown(org_name, display_name, trial_code)
+
+    created = outcome == "created"
+    named = OrganizationRef.from_api(data.get("organization"))
+    joined: list[OrganizationRef] = []
+    listed: list[OrganizationRef] = []
+    lookup_error: AccountLookupError | None = None
+    if created:
+        organization = named
+        if organization is None:
+            listed, lookup_error = await _list_after_onboarding()
+            organization = _created_organization(listed, org_name)
+    else:
+        # The account had no organization before, so every one it has now was
+        # joined through an invitation. The answer names only one of them, or
+        # null when none of the invited organizations exists: then no listed
+        # organization is the invitation's, whatever the list holds.
+        listed, lookup_error = await _list_after_onboarding()
+        if "organization" in data and data["organization"] is None:
+            _fail_organization_unknown(False, org_name, listed, lookup_error, trial_code, True)
+        joined = list(listed)
+        if named and named.name not in {o.name for o in joined}:
+            joined.insert(0, named)
+        organization = named or (joined[0] if joined else None)
+        if organization is not None:
+            primary = organization.name
+            joined.sort(key=lambda o: o.name != primary)
+
+    if organization is None:
+        _fail_organization_unknown(created, org_name, listed, lookup_error, trial_code, False)
+
+    active_set = _store_active_org(organization)
+
+    trial: TrialCodeResult | None = None
+    if trial_code and created:
+        with console.status("[dim]Redeeming trial code...[/dim]", spinner="dots"):
+            trial = await redeem_trial_code(API, organization.name, trial_code)
+    elif trial_code:
+        # Never on an organization someone else set up.
+        trial = TrialCodeResult(False, "joined_existing_organization")
+
+    return OnboardOutcome(
+        outcome=outcome,
+        organization=organization,
+        joined_organizations=joined,
+        trial_code=trial,
+        unused_org_name=org_name if not created else None,
+        unused_display_name=display_name if not created else None,
+        active_organization_set=active_set,
+        pipecat_org_override=_org_env_override(organization) if active_set else None,
+        **await _billing_for(organization),
+    )
+
+
+async def _billing_for(organization: OrganizationRef) -> dict:
+    with console.status("[dim]Checking billing...[/dim]", spinner="dots"):
+        billing = await fetch_billing_status(API, organization.name)
+    return {
+        "billing": billing,
+        "billing_url": billing_link(organization.name, billing, config.get("dashboard_host")),
+    }
+
+
+async def _onboarding_outcome_unknown(
+    org_name: str | None, display_name: str | None, trial_code: str | None
+) -> OnboardOutcome:
+    """The API answered, but not in a shape that says whether it created an
+    organization or joined the account to one (a body that could not be read,
+    say). Report what the account has now, without saying how it got it, and
+    redeem no trial code: the organization may not be one this run created.
+
+    Only an organization with the ID sent is reported and stored as active.
+    Another listed one may be a membership that appeared meanwhile, and a
+    generated ID can't be told from the list, so then nothing is stored and the
+    organizations are listed to choose from."""
+    unknown = (
+        "The request to set up your organization was answered, but the answer could not be read"
+    )
+    retry = _rerun_hint(org_name, display_name, trial_code)
+    retry_command = _onboard_command(org_name, display_name, trial_code)
+    trial = TrialCodeResult(False, "outcome_unknown") if trial_code else None
+    trial_json = trial.to_json() if trial else None
+    try:
+        with console.status("[dim]Checking your account...[/dim]", spinner="dots"):
+            organizations = await list_account_organizations(API)
+    except AccountLookupError as e:
+        _fail(
+            f"{unknown}, and your organizations could not be listed{_lookup_detail(e)}\n{retry}",
+            "outcome_unknown",
+            organizations=None,
+            trial_code=trial_json,
+            retry_command=retry_command,
+        )
+    if not organizations:
+        _fail(
+            f"{unknown}, and your account has no organization yet.\n{retry}",
+            "outcome_unknown",
+            organizations=[],
+            trial_code=trial_json,
+            retry_command=retry_command,
+        )
+
+    organization = next((o for o in organizations if o.name == org_name), None)
+    if organization is None:
+        names = ", ".join(_org_label(o) for o in organizations)
+        lines = [
+            f"{unknown}, so whether it created an organization or joined one you were invited "
+            f"to is not known. Your account belongs to: {names}. {_choose_org_hint('one')}"
+        ]
+        if trial:
+            host = config.get("dashboard_host") or DEFAULT_DASHBOARD_HOST
+            lines.append(
+                "The trial code was not redeemed. If an organization was created, redeem it "
+                f"on that organization's billing page in the dashboard:\n{escape(host)}"
+            )
+        _fail(
+            "\n".join(lines),
+            "outcome_unknown",
+            organizations=[o.to_json() for o in organizations],
+            trial_code=trial_json,
+        )
+    active_set = _store_active_org(organization)
+    return OnboardOutcome(
+        outcome="unknown",
+        organization=organization,
+        other_organizations=[o for o in organizations if o.name != organization.name],
+        trial_code=trial,
+        active_organization_set=active_set,
+        pipecat_org_override=_org_env_override(organization) if active_set else None,
+        **await _billing_for(organization),
+    )
+
+
+_TRIAL_CODE_LINES = {
+    "already_redeemed": "the organization already has an active trial.",
+    "already_used": "the organization has already used this code.",
+    "invalid": "the code is not valid or could not be redeemed.",
+    "joined_existing_organization": (
+        "you joined an existing organization, and a trial code only applies to an "
+        "organization you create."
+    ),
+    "outcome_unknown": (
+        "it isn't known whether this run created the organization, so the code was not "
+        "redeemed. Redeem it on the billing page below."
+    ),
+}
+
+
+def _trial_code_line(result: TrialCodeResult) -> str:
+    if result.applied:
+        return "Trial code applied."
+    reason = _TRIAL_CODE_LINES.get(result.reason or "")
+    if reason is None:
+        detail = f": {escape(result.message)}" if result.message else ""
+        reason = f"the request failed{detail}. You can redeem the code on the billing page below."
+    return f"[yellow]Trial code not applied:[/yellow] {reason}"
+
+
+def _billing_lines(outcome: OnboardOutcome) -> str:
+    # An instruction, not a forecast: the API checks billing only for the sessions
+    # that need it (those that create a Daily room, and telephony), not for every one.
+    url = escape(outcome.billing_url)
+    billing = outcome.billing
+    if billing is None:
+        return (
+            "Could not check whether billing is set up. If it isn't, add a card or redeem "
+            f"a trial code before starting sessions:\n{url}"
+        )
+    if billing.billing_ready:
+        how = "a card on file" if billing.payment_method_on_file else "an active trial"
+        return f"Billing is set up ({how}).\nBilling: {url}"
+    return (
+        "[yellow]Billing is not set up yet.[/yellow] Add a card or redeem a trial code "
+        f"before starting sessions (deploying doesn't need one):\n{url}"
+    )
+
+
+def _render_onboard_outcome(outcome: OnboardOutcome) -> None:
+    org = outcome.organization
+    override = outcome.pipecat_org_override
+    if console.json_output:
+        console.output_json(outcome.to_json())
+        # The words go to stderr in json mode, beside the object's keys.
+        if not outcome.active_organization_set:
+            console.print(_active_org_not_stored(org, _org_label(org)))
+        elif override:
+            console.print(_active_org_overridden(org, override, _org_label(org)))
+        return
+
+    if not outcome.active_organization_set:
+        active = _active_org_not_stored(org)
+    elif override:
+        active = _active_org_overridden(org, override)
+    else:
+        active = "It is now your active organization."
+    lines = []
+    if outcome.outcome == "created":
+        lines.append(f"Created organization {_org_label(org)}. {active}")
+    elif outcome.outcome == "unknown":
+        lines.append(f"Your account now belongs to {_org_label(org)}. {active}")
+        if outcome.other_organizations:
+            others = ", ".join(_org_label(o) for o in outcome.other_organizations)
+            lines.append(f"It also belongs to: {others}.")
+        lines.append(
+            "The answer to the setup request could not be read, so whether it created this "
+            "organization or joined one you were invited to is not known."
+        )
+    else:
+        lines.append(
+            f"Joined organization {_org_label(org)} through a pending invitation. {active}"
+        )
+        others = [o for o in outcome.joined_organizations if o.name != org.name]
+        if others:
+            lines.append("Also joined: " + ", ".join(_org_label(o) for o in others) + ".")
+        unused = []
+        if outcome.unused_org_name:
+            unused.append(f"the ID '{outcome.unused_org_name}'")
+        if outcome.unused_display_name:
+            unused.append(f"the name '{escape(outcome.unused_display_name)}'")
+        not_used = (
+            f", so {' and '.join(unused)} {'was' if len(unused) == 1 else 'were'} not used"
+            if unused
+            else ""
+        )
+        lines.append(f"No new organization was created{not_used}.")
+    if outcome.trial_code:
+        lines.append(_trial_code_line(outcome.trial_code))
+    lines.append("")
+    lines.append(_billing_lines(outcome))
+    console.success("\n".join(lines))
+
+
+@auth_cli.command(
+    name="onboard",
+    help="Set up your account's first organization after signing up. An account with a "
+    "pending invitation joins the invited organization instead. Without --org-name, asks "
+    "for the organization's ID and name at a terminal, and generates an ID elsewhere.",
+)
+@synchronizer.create_blocking
+@requires_token
+async def onboard(
+    org_name: str | None = typer.Option(
+        None,
+        "--org-name",
+        callback=_org_name_param,
+        help="Organization ID, which can't be changed later: 3-63 lowercase letters, "
+        "numbers and hyphens",
+    ),
+    display_name: str | None = typer.Option(
+        None, "--display-name", help="Organization name shown in the dashboard"
+    ),
+    trial_code: str | None = typer.Option(
+        None,
+        "--trial-code",
+        callback=_trial_code_param,
+        help="Trial code to redeem on the new organization",
+    ),
+):
+    if display_name is not None:
+        display_name = display_name.strip() or None
+    prompt = org_name is None and not console.json_output and stdin_is_interactive()
+    outcome = await _onboard_account(org_name, display_name, trial_code, prompt=prompt)
+    _render_onboard_outcome(outcome)
 
 
 # ----- Logout -----
@@ -474,7 +1316,7 @@ async def login():
 
 @auth_cli.command(name="logout", help="Logout from Pipecat Cloud")
 @synchronizer.create_blocking
-@requires_login
+@requires_token
 async def logout():
     refresh_token = config.get("refresh_token")
     revocation_succeeded = False
@@ -544,8 +1386,9 @@ async def _use_pat_impl(token: str):
             account_name, account_name_verbose = await _get_account_org(token, active_org)
             if account_name is None:
                 console.error(
-                    "Token is valid but account has no associated organization. "
-                    "Have you completed the onboarding process?"
+                    "The token is valid, but its account has no organization yet. Sign in "
+                    f"with [bold]{PIPECAT_CLI_NAME} auth login[/bold], then set one up with "
+                    f"[bold]{ONBOARD_COMMAND}[/bold]."
                 )
                 raise typer.Exit(1)
     except typer.Exit:

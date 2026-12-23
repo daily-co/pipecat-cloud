@@ -130,18 +130,38 @@ class _API:
         """Check if the current token is a Personal Access Token."""
         return bool(self.token and self.token.startswith("pcc_pat_"))
 
+    def uses_stored_sign_in(self) -> bool:
+        """Whether this client's token is the sign-in stored in the credentials
+        file, rather than one given another way: as PIPECAT_TOKEN, say.
+
+        What the file keeps beside its token (the refresh token, the expiry and
+        the active organization) belongs to that sign-in's account, which can be
+        another account than the token in use. Only the stored sign-in reads or
+        writes them.
+        """
+        from pipecatcloud.cli.config import config as cli_config
+
+        return bool(self.token) and self.token == cli_config.get("token", use_env=False)
+
     def _is_token_expired(self) -> bool:
         """Check if the current OAuth token is near expiry.
 
-        Returns False for PATs (they don't expire via OAuth) and for
-        non-OAuth tokens (no token_expires_at stored).
+        Returns False for PATs (they don't expire via OAuth), for non-OAuth
+        tokens (no token_expires_at stored), and for a token that is not the
+        sign-in stored in the credentials file: one given as PIPECAT_TOKEN, say.
+        The file's expiry and refresh token belong to its own sign-in, which can
+        be another account's, so refreshing would carry on as that account. A
+        token supplied explicitly is used as given for the whole command.
         """
         if self._is_pat():
             return False
 
+        if not self.uses_stored_sign_in():
+            return False
+
         from pipecatcloud.cli.config import config as cli_config
 
-        expires_at = cli_config.get("token_expires_at")
+        expires_at = cli_config.get("token_expires_at", use_env=False)
         if expires_at is None:
             return False
         # Refresh 60 seconds before actual expiry to avoid race conditions
@@ -162,7 +182,7 @@ class _API:
         from pipecatcloud.cli.config import config as cli_config
         from pipecatcloud.cli.config import update_user_config
 
-        refresh_token = cli_config.get("refresh_token")
+        refresh_token = cli_config.get("refresh_token", use_env=False)
         if not refresh_token:
             return None
 
@@ -265,15 +285,17 @@ class _API:
                 self.error_retry_after = response.headers.get("Retry-After")
                 # Extract PCC error code, where applicable
                 try:
-                    # Try to parse the error as JSON
                     error_data = await response.json()
-                    self.error = error_data
                 except Exception:
-                    # Fallback structure matching API format
-                    self.error = {
-                        "error": response.reason or "Bad Request",
-                        "code": str(response.status),
-                    }
+                    error_data = None
+                # A refusal whose body says nothing (`{}`, no body, or not JSON)
+                # is recorded in the API's error shape. Left empty, `self.error`
+                # reads as no error at all, and `create_api_method` would raise
+                # the HTTP error instead of returning it to the caller.
+                self.error = error_data or {
+                    "error": response.reason or f"HTTP {response.status}",
+                    "code": str(response.status),
+                }
                 response.raise_for_status()
 
             # 204 has no body, and Express strips Content-Type with it, so
@@ -456,6 +478,49 @@ class _API:
     @property
     def organizations(self):
         return self.create_api_method(self._organizations)
+
+    async def _account_organizations(self) -> dict | None:
+        """The organization list's answer as sent, for a caller that has to
+        tell an explicit empty list from an answer without one."""
+        return await self._base_request("GET", self.construct_api_url("organization_path"))
+
+    @property
+    def account_organizations(self):
+        return self.create_api_method(self._account_organizations)
+
+    # Onboarding: an account's first organization, created or joined
+
+    async def _onboarding(self, name: str | None = None, verbose_name: str | None = None) -> dict:
+        """Set up the account's first organization. Without `name` the API draws
+        one. An account with a pending invitation joins the invited
+        organization instead, and the API ignores both fields."""
+        url = self.construct_api_url("onboarding_path")
+        body: dict = {}
+        if name:
+            body["name"] = name
+        if verbose_name:
+            body["verboseName"] = verbose_name
+        return await self._base_request("POST", url, json=body) or {}
+
+    @property
+    def onboarding(self):
+        return self.create_api_method(self._onboarding)
+
+    async def _organization_redeem_trial_code(self, org: str, code: str) -> dict:
+        url = self.construct_api_url("redeem_trial_code_path").format(org=org)
+        return await self._base_request("POST", url, json={"code": code}) or {}
+
+    @property
+    def organization_redeem_trial_code(self):
+        return self.create_api_method(self._organization_redeem_trial_code)
+
+    async def _organization_billing_status(self, org: str) -> dict | None:
+        url = self.construct_api_url("billing_status_path").format(org=org)
+        return await self._base_request("GET", url)
+
+    @property
+    def organization_billing_status(self):
+        return self.create_api_method(self._organization_billing_status)
 
     # Daily API Key
 

@@ -120,7 +120,14 @@ def update_user_config(
     additional_data: dict | None = None,
     refresh_token: str | None = None,
     token_expires_at: float | None = None,
+    clear_active_org: bool = False,
 ):
+    """Write the given values to the credentials file.
+
+    `clear_active_org` removes the active organization, for a sign-in whose
+    account has none yet: an organization left from an earlier sign-in may
+    belong to another account. Each organization's own section stays.
+    """
     global user_config
 
     # Load the existing toml (if it exists)
@@ -129,6 +136,9 @@ def update_user_config(
     # Only update top level token if provided
     if token:
         existing_config["token"] = token
+
+    if clear_active_org and not active_org:
+        existing_config.pop("org", None)
 
     if refresh_token is not None:
         existing_config["refresh_token"] = refresh_token

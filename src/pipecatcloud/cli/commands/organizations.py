@@ -12,7 +12,7 @@ from rich import box
 from rich.table import Table
 
 from pipecatcloud._utils.async_utils import synchronizer
-from pipecatcloud._utils.auth_utils import requires_login
+from pipecatcloud._utils.auth_utils import NO_ORGANIZATION_MESSAGE, requires_login
 from pipecatcloud._utils.console_utils import console, stdin_is_interactive
 from pipecatcloud._utils.log_utils import describe_exception
 from pipecatcloud.cli import PIPECAT_CLI_NAME
@@ -113,10 +113,7 @@ async def list_organizations():
             raise typer.Exit(1)
 
     if not org_list or not len(org_list):
-        console.error(
-            "No organizations associated with user account. Please complete onboarding via the dashboard.",
-            subtitle=config.get("dashboard_host"),
-        )
+        console.error(NO_ORGANIZATION_MESSAGE)
         raise typer.Exit(1)
 
     if console.json_output:
