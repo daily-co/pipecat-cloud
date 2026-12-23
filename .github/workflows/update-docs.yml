@@ -94,6 +94,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pipecat-ai/docs
+          # Docs for unreleased changes wait here until this repo releases.
+          ref: next/cloud
           token: ${{ steps.app-token.outputs.token }}
           path: _docs
 
@@ -189,7 +191,7 @@ jobs:
               cd _docs && git fetch origin docs/cloud-pr-${{ steps.pr.outputs.number }} 2>/dev/null
               ```
               - If it exists: check it out (supports workflow re-runs)
-              - If not: create it from main
+              - If not: create it from the checked-out `next/cloud` branch
 
             ### Git config
             Before committing in `_docs`, set:
@@ -209,6 +211,7 @@ jobs:
             git push -u origin docs/cloud-pr-${{ steps.pr.outputs.number }}
             GH_TOKEN=$DOCS_TOKEN gh pr create \
               --repo pipecat-ai/docs \
+              --base next/cloud \
               --label auto-docs \
               --label pipecat-cloud \
               --title "docs: update for pipecat PR #${{ steps.pr.outputs.number }}" \
