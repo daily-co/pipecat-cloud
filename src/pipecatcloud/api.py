@@ -65,6 +65,14 @@ SECRETS_BULK_WRITE_CAPABILITY = "secrets-bulk-write"
 # included, so a 404 without it comes from a server that lacks them.
 TELEPHONY_NUMBERS_CAPABILITY = "telephony-numbers"
 
+# What this client takes, named on every request. A GitHub deploy that has been
+# applied and waits for its agent to become ready reads `rolling_out` only to a
+# client that names this capability. Every other client sees `deploying` until
+# the agent is ready, since a CLI built before the status existed would take it
+# for the end of the deploy.
+CLIENT_CAPABILITIES_HEADER = "Pipecat-Cloud-Client-Capabilities"
+DEPLOY_ROLLING_OUT_CAPABILITY = "deploy-rolling-out"
+
 # Failures that mean a request never left this machine: no connection was made
 # (the name did not resolve, the connection was refused or timed out, TLS or the
 # proxy failed) or the URL could not be used. Any other failure without an
@@ -121,7 +129,10 @@ class _API:
         return f"{config.get('api_host', '')}{config.get(path, '')}"
 
     def _configure_headers(self, override_token: str | None = None) -> dict:
-        headers = {"User-Agent": f"PipecatCloudCLI/{version}"}
+        headers = {
+            "User-Agent": f"PipecatCloudCLI/{version}",
+            CLIENT_CAPABILITIES_HEADER: DEPLOY_ROLLING_OUT_CAPABILITY,
+        }
         if self.token or override_token:
             headers["Authorization"] = f"Bearer {override_token or self.token}"
         return headers
